@@ -105,6 +105,7 @@ snapshot -> pull selected services -> compose up -d
 
 - The compose file is snapshotted to `.cetus/snapshots` before the pull.
 - The health gate reads `docker compose ps`. It fails on a missing container, `exited` or `dead` state, or an `unhealthy` health check. It passes after every selected service reports `running` and no service reports `starting` for 5 seconds.
+- On timeout the operation log names every watched service that is still not ready, with its state, health, and exit code. A slow health check and a crash loop therefore look different in the log.
 - One-shot services marked with `x-cetus-one-shot: true`, or `init*` services with `restart: no`, are excluded from the health gate.
 - Rollback restores the previous compose text and retags the previous image IDs before recreating containers. It does not restore volumes, named volumes, or external state.
 - `healthCheck: false` reports success after a clean `compose up`. `rollback: false` leaves the failed update in place and marks the operation failed.

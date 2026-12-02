@@ -215,6 +215,21 @@ export async function runAutoUpdate(
   return rollback(target, previousCompose, previousImages, selected, emit);
 }
 
+export function unreadyServices(rows: Record<string, any>[], expected: string[]) {
+  return expected.flatMap((name) => {
+    const row = rows.find((entry) => entry.Service === name);
+    if (!row) return [`${name} (missing)`];
+    const state = String(row.State ?? "").toLowerCase();
+    const health = String(row.Health ?? "").toLowerCase();
+    if (state === "running" && health !== "starting" && health !== "unhealthy") return [];
+    const details = [state || "unknown"];
+    if (health) details.push(`health ${health}`);
+    const exitCode = Number(row.ExitCode);
+    if (state !== "running" && Number.isFinite(exitCode) && exitCode !== 0) details.push(`exit ${exitCode}`);
+    return [`${name} (${details.join(", ")})`];
+  });
+}
+
 async function waitForHealth(
   target: AutoUpdateTarget,
   services: Record<string, any>,
@@ -227,10 +242,12 @@ async function waitForHealth(
   const graceMs = Math.max(10, Math.min(600, config.healthGraceSeconds ?? 90)) * 1_000;
   const deadline = Date.now() + graceMs;
   let stableSince = 0;
+  let lastRows: Record<string, any>[] = [];
   emit(`[cetus] Health gate: watching ${expected.join(", ")} for ${Math.round(graceMs / 1000)}s\n`);
 
   while (Date.now() < deadline) {
     const rows = await composePs(target.dir, target.projectName);
+    lastRows = rows;
     const states = expected.map((name) => rows.find((row) => row.Service === name));
     const failed = states.find((row) => !row || ["exited", "dead"].includes(String(row.State ?? "").toLowerCase()));
     if (failed) {
@@ -256,7 +273,12 @@ async function waitForHealth(
     await sleep(2_000);
   }
 
-  emit("[cetus] Health gate timed out.\n");
+  const blockers = unreadyServices(lastRows, expected);
+  if (blockers.length) {
+    emit(`[cetus] Health gate timed out after ${Math.round(graceMs / 1000)}s. Not ready: ${blockers.join(", ")}.\n`);
+  } else {
+    emit(`[cetus] Health gate timed out after ${Math.round(graceMs / 1000)}s. Services never stayed running for 5s.\n`);
+  }
   return false;
 }
 
