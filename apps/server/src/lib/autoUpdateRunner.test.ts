@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { dependentServices } from "./autoUpdateRunner.ts";
+import { dependentServices, unreadyServices } from "./autoUpdateRunner.ts";
 
 describe("dependent services", () => {
   test("finds services that share a network namespace", () => {
@@ -32,5 +32,27 @@ describe("dependent services", () => {
 
   test("ignores selected services and unrelated stacks", () => {
     expect(dependentServices({ a: { image: "a" }, b: { image: "b" } }, ["a"])).toEqual([]);
+  });
+});
+
+describe("health gate blockers", () => {
+  test("names services that are starting, restarting, or missing", () => {
+    const rows = [
+      { Service: "bazarr", State: "running", Health: "starting" },
+      { Service: "sonarr", State: "running", Health: "healthy" },
+      { Service: "gluetun", State: "restarting", ExitCode: 1 },
+      { Service: "cross-seed", State: "running" },
+    ];
+    expect(unreadyServices(rows, ["bazarr", "sonarr", "gluetun", "cross-seed", "radarr"])).toEqual([
+      "bazarr (running, health starting)",
+      "gluetun (restarting, exit 1)",
+      "radarr (missing)",
+    ]);
+  });
+
+  test("reports exited services even without a nonzero exit code", () => {
+    expect(unreadyServices([{ Service: "worker", State: "exited", ExitCode: 0 }], ["worker"])).toEqual([
+      "worker (exited)",
+    ]);
   });
 });
