@@ -104,8 +104,8 @@ snapshot -> pull selected services -> compose up -d
 ```
 
 - The compose file is snapshotted to `.cetus/snapshots` before the pull.
-- The health gate reads `docker compose ps`. It fails on a missing container, `exited` or `dead` state, or an `unhealthy` health check. It passes after every selected service reports `running` and no service reports `starting` for 5 seconds.
-- On timeout the operation log names every watched service that is still not ready, with its state, health, and exit code. A slow health check and a crash loop therefore look different in the log.
+- The health gate reads `docker compose ps`. It fails on a missing container, any state other than `running`, or an `unhealthy` health check. It passes after every selected service reports `running` and no service reports `starting` for 5 seconds.
+- If the grace period ends while services are still running with `health: starting`, the gate passes with a warning that names them. Images can ship health checks with long intervals (byparr uses 15 minutes), so waiting for the first result would guarantee a false rollback. The operation log still names every hard blocker with its state, health, and exit code, so a crash loop stays distinguishable from a slow check.
 - One-shot services marked with `x-cetus-one-shot: true`, or `init*` services with `restart: no`, are excluded from the health gate.
 - Rollback restores the previous compose text and retags the previous image IDs before recreating containers. It does not restore volumes, named volumes, or external state.
 - `healthCheck: false` reports success after a clean `compose up`. `rollback: false` leaves the failed update in place and marks the operation failed.
@@ -165,7 +165,7 @@ manager restarts -> reconcileSelfUpdates reads the status file -> operation fini
 - A manual Run now saves the dialog state first. The run uses the saved stack override, or the fleet defaults forced on when the stack inherits them.
 - The auto-update scheduler only reads saved metadata. Editing `cetus.json` on disk requires a stack scan or a metadata save before the new schedule is visible.
 - Rollback restores files and images, not application data. A database migration that runs on start is not reversed.
-- The health gate polls for at most `healthGraceSeconds`. A service that needs longer to become healthy is treated as failed and rolled back.
+- The health gate polls for at most `healthGraceSeconds`. A service still `starting` at the deadline is accepted when it is running and not unhealthy; the operation log names it and the result reports that health checks were still starting. A crashed, restarting, missing, or unhealthy service is rolled back.
 - Auto-update skips services with a `build:` key because they have no registry tag to pull. Build and publish those images outside Cetus.
 - `compose up` is not given the selected service list during an auto-update, so dependencies and sidecars outside `services` are reconciled too. Only the selected services are pulled and health-checked.
 - An empty or absent `excludeServices` means no exclusions. Excluding every service is rejected by the dialog and leaves nothing to update.
