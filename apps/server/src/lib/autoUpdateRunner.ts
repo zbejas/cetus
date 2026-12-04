@@ -203,9 +203,14 @@ export async function runAutoUpdate(
   const healthTargets = forceWholeStack
     ? Object.keys(services).filter((name) => runningServices.has(name))
     : selected;
-  const healthy = await waitForHealth(target, services, healthTargets, config, emit);
-  if (healthy) {
-    return { status: "success", message: "Images updated and health checks passed." };
+  const health = await waitForHealth(target, services, healthTargets, config, emit);
+  if (health.ok) {
+    return {
+      status: "success",
+      message: health.starting?.length
+        ? `Images updated and containers are running. Health checks were still starting for ${health.starting.join(", ")}.`
+        : "Images updated and health checks passed.",
+    };
   }
 
   emit("[cetus] Health gate failed after update.\n");
@@ -230,15 +235,38 @@ export function unreadyServices(rows: Record<string, any>[], expected: string[])
   });
 }
 
+export function stillStartingServices(rows: Record<string, any>[], expected: string[]) {
+  return expected.filter((name) => {
+    const row = rows.find((entry) => entry.Service === name);
+    return String(row?.State ?? "").toLowerCase() === "running"
+      && String(row?.Health ?? "").toLowerCase() === "starting";
+  });
+}
+
+export function evaluateHealthTimeout(rows: Record<string, any>[], expected: string[]) {
+  const blockers = unreadyServices(rows, expected);
+  const starting = stillStartingServices(rows, expected);
+  return {
+    pass: starting.length > 0 && blockers.length === starting.length,
+    starting,
+    blockers,
+  };
+}
+
+interface HealthGateResult {
+  ok: boolean;
+  starting?: string[];
+}
+
 async function waitForHealth(
   target: AutoUpdateTarget,
   services: Record<string, any>,
   selected: string[],
   config: AutoUpdateRunConfig,
   emit: (text: string) => void,
-) {
+): Promise<HealthGateResult> {
   const expected = selected.filter((name) => !isOneShot(name, services[name] ?? {}));
-  if (!expected.length) return true;
+  if (!expected.length) return { ok: true };
   const graceMs = Math.max(10, Math.min(600, config.healthGraceSeconds ?? 90)) * 1_000;
   const deadline = Date.now() + graceMs;
   let stableSince = 0;
@@ -252,12 +280,12 @@ async function waitForHealth(
     const failed = states.find((row) => !row || ["exited", "dead"].includes(String(row.State ?? "").toLowerCase()));
     if (failed) {
       emit(`[cetus] Service failed health gate: ${failed?.Service ?? "unknown"}\n`);
-      return false;
+      return { ok: false };
     }
     const unhealthy = states.find((row) => String(row?.Health ?? "").toLowerCase() === "unhealthy");
     if (unhealthy) {
       emit(`[cetus] Service reported unhealthy: ${unhealthy.Service}\n`);
-      return false;
+      return { ok: false };
     }
     const starting = states.some((row) => String(row?.Health ?? "").toLowerCase() === "starting");
     const running = states.every((row) => String(row?.State ?? "").toLowerCase() === "running");
@@ -265,7 +293,7 @@ async function waitForHealth(
       if (!stableSince) stableSince = Date.now();
       if (Date.now() - stableSince >= 5_000) {
         emit("[cetus] Health gate passed.\n");
-        return true;
+        return { ok: true };
       }
     } else {
       stableSince = 0;
@@ -273,13 +301,18 @@ async function waitForHealth(
     await sleep(2_000);
   }
 
-  const blockers = unreadyServices(lastRows, expected);
-  if (blockers.length) {
-    emit(`[cetus] Health gate timed out after ${Math.round(graceMs / 1000)}s. Not ready: ${blockers.join(", ")}.\n`);
-  } else {
-    emit(`[cetus] Health gate timed out after ${Math.round(graceMs / 1000)}s. Services never stayed running for 5s.\n`);
+  const seconds = Math.round(graceMs / 1000);
+  const outcome = evaluateHealthTimeout(lastRows, expected);
+  if (outcome.pass) {
+    emit(`[cetus] Health gate passed with warning after ${seconds}s: health check still starting for ${outcome.starting.join(", ")}. Running and not unhealthy, so the gate accepts the update instead of rolling back.\n`);
+    return { ok: true, starting: outcome.starting };
   }
-  return false;
+  if (outcome.blockers.length) {
+    emit(`[cetus] Health gate timed out after ${seconds}s. Not ready: ${outcome.blockers.join(", ")}.\n`);
+  } else {
+    emit(`[cetus] Health gate timed out after ${seconds}s. Services never stayed running for 5s.\n`);
+  }
+  return { ok: false };
 }
 
 async function rollback(

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { dependentServices, unreadyServices } from "./autoUpdateRunner.ts";
+import { dependentServices, evaluateHealthTimeout, unreadyServices } from "./autoUpdateRunner.ts";
 
 describe("dependent services", () => {
   test("finds services that share a network namespace", () => {
@@ -54,5 +54,44 @@ describe("health gate blockers", () => {
     expect(unreadyServices([{ Service: "worker", State: "exited", ExitCode: 0 }], ["worker"])).toEqual([
       "worker (exited)",
     ]);
+  });
+});
+
+describe("health gate timeout outcome", () => {
+  test("accepts running services whose health check has not completed", () => {
+    const rows = [
+      { Service: "byparr", State: "running", Health: "starting" },
+      { Service: "sonarr", State: "running", Health: "healthy" },
+    ];
+    expect(evaluateHealthTimeout(rows, ["byparr", "sonarr"])).toEqual({
+      pass: true,
+      starting: ["byparr"],
+      blockers: ["byparr (running, health starting)"],
+    });
+  });
+
+  test("fails when a starting service is joined by an unhealthy or restarting one", () => {
+    const rows = [
+      { Service: "byparr", State: "running", Health: "starting" },
+      { Service: "gluetun", State: "restarting", ExitCode: 1 },
+    ];
+    expect(evaluateHealthTimeout(rows, ["byparr", "gluetun"])).toEqual({
+      pass: false,
+      starting: ["byparr"],
+      blockers: ["byparr (running, health starting)", "gluetun (restarting, exit 1)"],
+    });
+    expect(evaluateHealthTimeout([
+      { Service: "sonarr", State: "running", Health: "unhealthy" },
+    ], ["sonarr"]).pass).toBe(false);
+  });
+
+  test("does not pass when every service is ready but never stayed running", () => {
+    expect(evaluateHealthTimeout([
+      { Service: "sonarr", State: "running", Health: "healthy" },
+    ], ["sonarr"])).toEqual({
+      pass: false,
+      starting: [],
+      blockers: [],
+    });
   });
 });
