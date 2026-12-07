@@ -16,7 +16,8 @@ Read the subsystem doc for the area you are touching. The knowledge base starts 
 | [`docs/settings.md`](docs/settings.md) | Bootstrap environment, SQLite settings, users, invites, OIDC, SMTP, notifications, palettes, restart boundaries | Changing settings or authentication |
 | [`docs/logs.md`](docs/logs.md) | Fleet log viewer, split panes, streaming, retries, limits | Changing logs or log transport |
 | [`docs/worker.md`](docs/worker.md) | Worker enrollment, outbound WebSocket, remote capabilities | Changing remote hosts or worker mode |
-| [`docs/updates.md`](docs/updates.md) | Registry digest checks, schedules, health gates, rollback | Changing update checks or auto-update |
+| [`docs/tasks.md`](docs/tasks.md) | Unified schedules, actions, targets, catch-up, concurrency, run history, migration | Changing scheduling, task runs, or automation |
+| [`docs/updates.md`](docs/updates.md) | Registry digest checks, update execution, health gates, rollback, manual queue | Changing image updates or update checks |
 | [`docs/releases.md`](docs/releases.md) | Version bumps, CI, release workflow, GHCR tags, manual rebuilds | Shipping or changing release automation |
 | [`docs/decisions.md`](docs/decisions.md) | Locked product, architecture, security, and delivery decisions | Checking why a choice was made |
 | [`docs/competitive.md`](docs/competitive.md) | Dockge, Dokploy, Portainer, and Cetus compared | Product positioning |
@@ -40,11 +41,11 @@ apps/
     src/auth.ts              better-auth, OIDC provider, seed users
     src/config.ts            Bootstrap config, stored settings, package version
     src/db/                  Schema, CREATE SQL, SQLite handle
-    src/lib/                 Docker, stacks, operations, settings, invites, mail, notifications
+    src/lib/                 Docker, stacks, operations, tasks, settings, invites, mail, notifications
   web/
     src/                     React SPA
     public/                  Favicon, app icons, manifest
-packages/shared/src/         Shared types, scopes, palettes
+packages/shared/src/         Shared types, scopes, tasks, palettes
 assets/                      README banner, logo, and screenshots
 compose/                     Manager and worker compose files
 docs/                        Engineering knowledge base
@@ -71,7 +72,7 @@ Add `bun run test:e2e` when Docker and local test stacks are available. Run `bun
 
 ## Architecture at a glance
 
-The manager is the only public HTTP surface. It serves the SPA, REST API, MCP, and the worker WebSocket. Workers dial out; no inbound worker ports. Stack files stay on disk under the stacks directory. SQLite stores the index, users, settings, operations, audit, and sealed secrets.
+The manager is the only public HTTP surface. It serves the SPA, REST API, MCP, and the worker WebSocket. Workers dial out; no inbound worker ports. Stack files stay on disk under the stacks directory. SQLite stores the index, users, settings, tasks, operations, audit, and sealed secrets.
 
 ```text
 Browser -> Bun :3000 -> /api/*, /mcp, /api/ws/worker, dist/web
@@ -106,7 +107,7 @@ See [`docs/releases.md`](docs/releases.md) for the full flow.
 9. **SQLite schema changes are idempotent.** Add `CREATE TABLE IF NOT EXISTS` or `CREATE INDEX IF NOT EXISTS` to `apps/server/src/db/sql.ts` and update Drizzle schema together.
 10. **Keep the existing visual system.** Deep-ocean palette, Glacier default, native `<dialog>`, shared UI primitives, no nested cards.
 11. **No private deployment details in public docs or artifacts.** Do not add hostnames, credentials, internal ports, or data paths beyond what the repo already documents.
-12. **One manager per database.** The schedulers and worker registry are in-process. Workers dial out; never publish an inbound worker port.
+12. **One manager per database.** The task scheduler, other schedulers, and worker registry are in-process. Workers dial out; never publish an inbound worker port.
 13. **No destructive git unless asked.** Do not rewrite history, force-push, or delete branches.
 
 ## Docs authoring

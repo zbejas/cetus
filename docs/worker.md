@@ -8,6 +8,8 @@ Cetus workers are headless processes that dial out to one manager. This slice co
 |---|---|
 | `apps/server/src/worker.ts` | Worker entrypoint, WebSocket client, snapshot loop, command executor |
 | `apps/server/src/lib/remote.ts` | Manager-side worker registry, command send, log request correlation |
+| `apps/server/src/lib/taskRunner.ts` | Task target dispatch to worker update and lifecycle operations |
+| `apps/server/src/lib/taskTargets.ts` | Offline worker target availability and target resolution |
 | `apps/server/src/lib/hosts.ts` | Host summaries and inventory, including remote snapshots |
 | `apps/server/src/lib/stacks.ts` | `syncRemoteStacks` and remote stack detail reads |
 | `apps/server/src/http/app.ts` | `/api/hosts/enroll` and `/api/ws/worker` |
@@ -54,7 +56,7 @@ Set `CETUS_LOCAL_ADDRESS` to the worker's LAN hostname or IP, without a scheme o
 
 ### Update a worker
 
-The worker reports its Cetus version in the host list. When the version is older than the manager and the worker supports self-update, the Hosts page and host detail page show an update button. The worker starts a detached helper, recreates its own container, and reports the result after reconnecting. The Hosts page also has an Update all action that starts the same helper for every online worker running an older supported build; offline and pre-self-update workers are reported as skipped. Global auto-update applies to the hidden worker stack on the same schedule once the worker supports self-update.
+The worker reports its Cetus version in the host list. When the version is older than the manager and the worker supports self-update, the Hosts page and host detail page show an update button. The worker starts a detached helper, recreates its own container, and reports the result after reconnecting. The Hosts page also has an Update all action that starts the same helper for every online worker running an older supported build; offline and pre-self-update workers are reported as skipped. An update task can target the hidden worker stack through the same self-update helper once the worker supports it.
 
 A worker running a build before the self-update protocol cannot update itself safely. Update it once from its stack directory:
 
@@ -64,7 +66,7 @@ docker compose pull
 docker compose up -d
 ```
 
-After it reconnects on the new build, panel updates and the global schedule manage it.
+After it reconnects on the new build, panel updates and task update targets manage it.
 
 ## Protocol
 
@@ -104,6 +106,15 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 | Manager to worker | `registry.auth` | Docker `auths` object for the credentials that target this worker |
 | Manager to worker | `worker.self-update` | Operation ID, worker stack, Compose file, and config for a detached self-update |
 
+### Tasks on workers
+
+- The manager owns task scheduling, target resolution, concurrency, and run status. The worker executes the existing `command` and `auto-update` messages and streams output back. No task message type is added.
+- An offline worker target is unavailable in preview and is written as a skipped target at run time with `Worker is offline.` The rest of the task run continues.
+- If a worker disconnects after an operation starts, the operation may stay running until its task timeout or be reconciled from its terminal status. The task target does not retry automatically; the next task run tries again.
+- A task update target sends `auto-update` and uses the same health gate and rollback code as a panel update. A lifecycle target sends the Compose command, including `down --remove-orphans` for a down task.
+- `CETUS_TASK_CONCURRENCY` is manager-side. A task can start several update targets on the same worker at once; lifecycle targets in one task run are sequential. The manager skips a stack that already has a running operation.
+- A worker Cetus stack can be an update target only through `worker.self-update`. A worker build that does not support self-update fails that target until it is updated once manually. Lifecycle tasks never target a Cetus stack.
+
 ## What works
 
 - Enrollment with a 15-minute single-use token.
@@ -114,16 +125,16 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - Per-service start, stop, and restart through the manager.
 - Log reads through the manager, including live container log streams over `container.logs.start`, `container.logs.chunk`, and `container.logs.stop`.
 - Live all-service stack logs through `stack.logs.start`, `stack.logs.chunk`, and `stack.logs.stop`. The worker follows `docker compose logs` and streams every service in the stack.
-- Remote stack metadata writes, including auto-update schedules, through `metadata.write` and `metadata.written`.
+- Remote stack metadata writes through `metadata.write` and `metadata.written`. A legacy `autoUpdate` block can stay in `cetus.json`, but Tasks does not read it.
 - Remote compose and env edits through `compose.write` and `compose.written`. The worker validates YAML, snapshots the previous compose file under `.cetus/snapshots`, and writes atomically. A stale `baseHash` returns a conflict instead of overwriting.
 - Remote stack delete. The worker runs `compose down`, snapshots the compose file, and moves the stack directory to `data/trash` on the worker. The manager removes the index row after the operation succeeds.
 - Managed container start, stop, restart, pause, unpause, and remove through `container.action` and `container.actioned`. The worker rejects standalone containers without a Compose project label.
 - Remote image, volume, network, container, builder, and system maintenance through `maintenance` and `maintenance.result`. The worker sends a fresh snapshot after a successful action.
-- Remote registry digest checks and scheduled auto-updates through `update-check` and `auto-update`.
+- Remote registry digest checks and task update targets through `update-check` and `auto-update`.
 - Per-host registry credentials through `registry.auth`. The worker writes `<data>/docker/config.json` with mode `0600`, merges a visible host `~/.docker/config.json` under the Cetus credentials, points `DOCKER_CONFIG` at that directory, and uses it for digest checks and image pulls. The manager sends the full Cetus replacement at enrollment and whenever a credential changes.
 - Cetus version reporting. The worker sends `cetusVersion` and `selfUpdateSupported` in its snapshot info, so the host page and dashboard can flag an out-of-date worker.
 - Safe worker self-update through `worker.self-update`. The worker identifies its own container, starts a detached helper with a rollback tag and health gate, and reports `operation.finished` after reconnecting.
-- Global auto-update includes the hidden `cetus-worker` stack when the worker supports self-update and its version is older than the manager.
+- All-stack update tasks include the hidden `cetus-worker` stack. It updates through self-update when the worker supports it, or fails that target until the worker is updated once manually. Lifecycle tasks exclude it.
 - Remote stacks appear in the dashboard, stacks table, host page, and MCP list tools, except the Cetus worker stack itself.
 
 ## What is not in this slice
@@ -143,13 +154,14 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - A stack whose name or Compose project is `cetus-worker` is hidden from fleet lists, registry sweeps, and bulk updates. Keep the `compose/worker.yaml` project name when changing the worker recipe.
 - The manager filters host and stack results for API keys with host or stack targets. Keep `keyRestrictions` and `filterHostsForActor` / `filterStacksForActor` in sync when adding routes.
 - The worker shares the Docker socket with its own Cetus container. Do not mount a remote Docker socket over a network.
-- A worker running Cetus before the self-update protocol reports no Cetus version and `worker.selfUpdateSupported: false`. Update it once manually with its Compose file. After it reconnects on the new build, the host page offers the update button and the global schedule can update it.
+- A worker running Cetus before the self-update protocol reports no Cetus version and `worker.selfUpdateSupported: false`. Update it once manually with its Compose file. After it reconnects on the new build, the host page offers the update button and task update targets can include it.
 - The worker self-update helper receives the worker's `CETUS_*` environment variables plus `DOCKER_CONFIG`. Keep required Compose interpolation values in the worker environment or its stack `.env` file.
 - The worker Docker config contains base64 registry credentials, not sealed values. It can also include a merged host Docker login. Keep the worker data directory private and back it up as a secret.
 - Registry auth travels over the worker WebSocket. Use `wss://` outside local development; the manager sends credentials only after the worker authenticates with its secret.
 
 ## Related docs
 
+- [Tasks](tasks.md) - schedules and task operations on workers
 - [Updates](updates.md)
 - [Decision log](decisions.md)
 - [Docs index](README.md)

@@ -5,7 +5,8 @@ import { and, desc, eq, lt } from "drizzle-orm";
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { config } from "../config.ts";
-import type { Actor, AutoUpdateConfig, Operation, OperationType } from "@shared/types.ts";
+import type { Actor, Operation, OperationType } from "@shared/types.ts";
+import { DEFAULT_TASK_UPDATE_OPTIONS } from "@shared/tasks.ts";
 import { recordAudit } from "./security.ts";
 import { getHostRow, workerSelfUpdateSupported } from "./hosts.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
@@ -17,14 +18,11 @@ import {
   invalidateStackCache,
   markRemoteStackDeleting,
   moveToTrash,
-  readMetadata,
   snapshotCurrent,
 } from "./stacks.ts";
 import { runAutoUpdate } from "./autoUpdateRunner.ts";
-import { readAutoUpdateState, recordAutoUpdateRun, refreshAutoUpdateNext, setAutoUpdateCooldown } from "./autoUpdateState.ts";
+import { setAutoUpdateCooldown } from "./autoUpdateState.ts";
 import { pullRateLimitBackoffMinutes } from "./rateLimit.ts";
-import { manualAutoUpdateConfig, resolveAutoUpdate } from "./autoUpdateConfig.ts";
-import { readGlobalAutoUpdate } from "./globalAutoUpdate.ts";
 import { markUpdateApplied, pruneUpdateCheckServices } from "./updateCheckState.ts";
 import { notifyEvent } from "./notifications.ts";
 import { getSelfInfo, isSelfUpdateTarget } from "./selfInfo.ts";
@@ -39,6 +37,39 @@ import {
 
 const buffers = new Map<string, string>();
 const flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export interface UpdateRunConfig {
+  services?: string[];
+  excludeServices?: string[];
+  healthCheck: boolean;
+  rollback: boolean;
+  healthGraceSeconds: number;
+  respectUpdateLabels: boolean;
+}
+
+export function normalizeUpdateRunConfig(input: Partial<UpdateRunConfig> | null | undefined): UpdateRunConfig {
+  const value = input ?? {};
+  const grace = Number(value.healthGraceSeconds);
+  return {
+    services: Array.isArray(value.services)
+      ? Array.from(new Set(value.services.map(String).map((name) => name.trim()).filter(Boolean)))
+      : undefined,
+    excludeServices: Array.isArray(value.excludeServices)
+      ? Array.from(new Set(value.excludeServices.map(String).map((name) => name.trim()).filter(Boolean)))
+      : [],
+    healthCheck: typeof value.healthCheck === "boolean" ? value.healthCheck : true,
+    rollback: typeof value.rollback === "boolean" ? value.rollback : true,
+    healthGraceSeconds: Number.isFinite(grace) ? grace : 90,
+    respectUpdateLabels: typeof value.respectUpdateLabels === "boolean" ? value.respectUpdateLabels : true,
+  };
+}
+
+export function manualUpdateRunConfig(): UpdateRunConfig {
+  return normalizeUpdateRunConfig({
+    ...DEFAULT_TASK_UPDATE_OPTIONS,
+    respectUpdateLabels: false,
+  });
+}
 
 function operationToJson(row: typeof schema.operation.$inferSelect): Operation {
   return {
@@ -191,7 +222,7 @@ function startSelfUpdateOperation(
   stackRow: NonNullable<ReturnType<typeof getStackRow>>,
   actor: Actor,
   request?: Request,
-  options: { trigger?: "schedule" | "manual" | "bulk" | "queue"; config?: AutoUpdateConfig; trackAutoUpdate?: boolean } = {},
+  options: { trigger?: "schedule" | "manual" | "bulk" | "queue"; config?: UpdateRunConfig; taskRunId?: string } = {},
 ): Operation {
   const self = getSelfInfo();
   if (!self) throw new Error("Cetus could not identify its own container for a self-update.");
@@ -200,6 +231,7 @@ function startSelfUpdateOperation(
     eq(schema.operation.status, "running"),
   )).get();
   if (running) throw new Error("Another operation is already running for this stack.");
+  const automatic = options.config !== undefined;
 
   const operation = createOperation({
     type: "update",
@@ -208,12 +240,9 @@ function startSelfUpdateOperation(
     stackName: stackRow.name,
     actor,
   });
-  if (options.trackAutoUpdate) {
-    recordAutoUpdateRun(stackRow.id, "running", operation.id);
-  }
   recordAudit({
     actor,
-    action: options.trackAutoUpdate ? "stack.auto-update" : "update",
+    action: automatic ? "stack.auto-update" : "update",
     resourceType: "stack",
     resourceId: stackRow.id,
     hostId: stackRow.hostId,
@@ -222,7 +251,9 @@ function startSelfUpdateOperation(
       operationId: operation.id,
       selfUpdate: true,
       trigger: options.trigger ?? "manual",
-      ...(options.config ? { cron: options.config.cron, timezone: options.config.timezone } : {}),
+      ...(options.config?.services?.length ? { services: options.config.services } : {}),
+      ...(options.config?.excludeServices?.length ? { excludeServices: options.config.excludeServices } : {}),
+      ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
     },
     request,
   });
@@ -281,7 +312,6 @@ function startSelfUpdateOperation(
     appendOutput(operation.id, `[cetus] Self-update helper failed to start: ${result.error}\n`);
     finishOperation(operation.id, "failed", 1);
     removeSelfUpdateTag(backupTag);
-    if (options.trackAutoUpdate) recordAutoUpdateRun(stackRow.id, "failed", operation.id);
   } else {
     appendOutput(
       operation.id,
@@ -295,7 +325,7 @@ export function startWorkerSelfUpdateOperation(
   stackRow: NonNullable<ReturnType<typeof getStackRow>>,
   actor: Actor,
   request?: Request,
-  options: { trigger?: "schedule" | "manual" | "bulk" | "queue"; config?: AutoUpdateConfig; trackAutoUpdate?: boolean } = {},
+  options: { trigger?: "schedule" | "manual" | "bulk" | "queue"; config?: UpdateRunConfig; taskRunId?: string } = {},
 ): Operation {
   const owner = getHostRow(stackRow.hostId);
   if (owner?.kind !== "worker") throw new Error("The worker stack does not belong to a worker host.");
@@ -307,6 +337,7 @@ export function startWorkerSelfUpdateOperation(
     eq(schema.operation.status, "running"),
   )).get();
   if (running) throw new Error("Another operation is already running for this stack.");
+  const automatic = options.config !== undefined;
 
   const operation = createOperation({
     type: "update",
@@ -315,19 +346,20 @@ export function startWorkerSelfUpdateOperation(
     stackName: stackRow.name,
     actor,
   });
-  if (options.trackAutoUpdate) recordAutoUpdateRun(stackRow.id, "running", operation.id);
   recordAudit({
     actor,
-    action: options.trackAutoUpdate ? "stack.auto-update" : "worker.self-update",
-    resourceType: options.trackAutoUpdate ? "stack" : "host",
-    resourceId: options.trackAutoUpdate ? stackRow.id : stackRow.hostId,
+    action: automatic ? "stack.auto-update" : "worker.self-update",
+    resourceType: automatic ? "stack" : "host",
+    resourceId: automatic ? stackRow.id : stackRow.hostId,
     hostId: stackRow.hostId,
     stackId: stackRow.id,
     metadata: {
       operationId: operation.id,
       trigger: options.trigger ?? "manual",
       targetVersion: config.version,
-      ...(options.config ? { cron: options.config.cron, timezone: options.config.timezone } : {}),
+      ...(options.config?.services?.length ? { services: options.config.services } : {}),
+      ...(options.config?.excludeServices?.length ? { excludeServices: options.config.excludeServices } : {}),
+      ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
     },
     request,
   });
@@ -338,13 +370,12 @@ export function startWorkerSelfUpdateOperation(
     stackName: stackRow.name,
     projectName: stackRow.projectName,
     composeFile: stackRow.composeFile,
-    config: options.config ?? {},
+    config: options.config ? normalizeUpdateRunConfig(options.config) : {},
     targetVersion: config.version,
   });
   if (!sent) {
     appendOutput(operation.id, "[cetus] Worker is not connected.\n");
     finishOperation(operation.id, "failed", 1);
-    if (options.trackAutoUpdate) recordAutoUpdateRun(stackRow.id, "failed", operation.id);
   } else {
     appendOutput(
       operation.id,
@@ -428,15 +459,11 @@ async function reconcileSelfUpdatesOnce() {
       }
       finishOperation(meta.operationId, success ? "success" : "failed", typeof status.exitCode === "number" ? status.exitCode : null);
       if (operation.stackId) {
-        const stackRow = getStackRow(operation.stackId);
-        if (stackRow) {
-          const autoState = readAutoUpdateState(operation.stackId);
-          if (autoState.lastOperationId === operation.id) {
-            const config = resolveAutoUpdate(readMetadata(stackRow), readGlobalAutoUpdate()).config;
-            recordAutoUpdateRun(operation.stackId, success ? "success" : "failed", operation.id);
-            refreshAutoUpdateNext(operation.stackId, config);
-            if (success) markUpdateApplied(operation.stackId, config?.services, config?.excludeServices);
-          }
+        if (success && operation.type === "update") {
+          const taskTarget = db.select({ id: schema.taskRunTarget.id }).from(schema.taskRunTarget)
+            .where(eq(schema.taskRunTarget.operationId, operation.id))
+            .get();
+          if (!taskTarget) markUpdateApplied(operation.stackId);
         }
         await refreshStackAfterOperation(operation.stackId, success);
       }
@@ -460,10 +487,6 @@ async function reconcileSelfUpdatesOnce() {
     if (host?.status === "online") continue;
     appendOutput(operation.id, "\n[cetus] Worker did not report back after the update. Marking the operation failed.\n");
     finishOperation(operation.id, "failed", 1);
-    const autoState = readAutoUpdateState(stackRow.id);
-    if (autoState.lastOperationId === operation.id) {
-      recordAutoUpdateRun(stackRow.id, "failed", operation.id);
-    }
   }
 }
 
@@ -578,45 +601,35 @@ export function startComposeOperation(input: ComposeOperationInput): Operation {
   return operation;
 }
 
-export const AUTO_UPDATE_ACTOR: Actor = {
-  type: "user",
-  id: "system",
-  name: "Auto-update",
-  role: "admin",
-  scopes: ["*"],
-};
-
-export interface AutoUpdateRunOptions {
-  config?: AutoUpdateConfig;
-  trigger?: "schedule" | "manual" | "bulk" | "queue";
+export interface UpdateRunOptions {
+  config: UpdateRunConfig;
+  trigger: "schedule" | "manual" | "bulk" | "queue";
+  taskRunId?: string;
 }
 
 export function startAutoUpdateOperation(
   stackId: string,
   actor: Actor,
   request?: Request,
-  options: AutoUpdateRunOptions = {},
+  options: UpdateRunOptions = { config: manualUpdateRunConfig(), trigger: "manual" },
 ): Operation {
   const stackRow = getStackRow(stackId);
   if (!stackRow) throw new Error("Stack not found");
-  const metadata = readMetadata(stackRow);
-  const global = readGlobalAutoUpdate();
-  const resolved = options.config ?? resolveAutoUpdate(metadata, global).config;
-  const config = resolved ?? manualAutoUpdateConfig(metadata, global);
-  const respectUpdateLabels = options.trigger === "schedule";
+  const config = normalizeUpdateRunConfig(options.config);
+  const respectUpdateLabels = options.trigger === "schedule" && config.respectUpdateLabels;
   if (isSelfUpdateTarget(stackRow)) {
     return startSelfUpdateOperation(stackRow, actor, request, {
-      trigger: options.trigger ?? "manual",
-      config,
-      trackAutoUpdate: true,
+      trigger: options.trigger,
+      config: { ...config, respectUpdateLabels },
+      taskRunId: options.taskRunId,
     });
   }
   const owner = getHostRow(stackRow.hostId);
   if (isCetusWorkerStackName(stackRow.name, stackRow.projectName) && owner?.kind === "worker") {
     return startWorkerSelfUpdateOperation(stackRow, actor, request, {
-      trigger: options.trigger ?? "manual",
-      config,
-      trackAutoUpdate: true,
+      trigger: options.trigger,
+      config: { ...config, respectUpdateLabels },
+      taskRunId: options.taskRunId,
     });
   }
   const running = db.select().from(schema.operation).where(and(
@@ -633,7 +646,6 @@ export function startAutoUpdateOperation(
     actor,
   });
 
-  recordAutoUpdateRun(stackRow.id, "running", operation.id);
   recordAudit({
     actor,
     action: "stack.auto-update",
@@ -643,9 +655,10 @@ export function startAutoUpdateOperation(
     stackId: stackRow.id,
     metadata: {
       operationId: operation.id,
-      cron: config.cron,
-      timezone: config.timezone,
-      trigger: options.trigger ?? "manual",
+      trigger: options.trigger,
+      ...(config.services?.length ? { services: config.services } : {}),
+      ...(config.excludeServices?.length ? { excludeServices: config.excludeServices } : {}),
+      ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
     },
     request,
   });
@@ -662,7 +675,6 @@ export function startAutoUpdateOperation(
     if (!sent) {
       appendOutput(operation.id, "[cetus] Worker is not connected.\n");
       finishOperation(operation.id, "failed", 1);
-      recordAutoUpdateRun(stackRow.id, "failed", operation.id);
     }
     return operation;
   }
@@ -693,20 +705,10 @@ export function startAutoUpdateOperation(
           operation.id,
           `\n[cetus] Registry pull limit reached. Scheduled updates pause for ${pullRateLimitBackoffMinutes()} minutes.\n`,
         );
-      }
-      finishOperation(
-        operation.id,
-        result.status === "success" || result.status === "skipped" ? "success" : "failed",
-        result.status === "success" || result.status === "skipped" ? 0 : 1,
-      );
-      if (result.rateLimited) {
         setAutoUpdateCooldown(pullRateLimitBackoffMinutes());
-        recordAutoUpdateRun(stackRow.id, "rate-limited", operation.id);
-        refreshAutoUpdateNext(stackRow.id, config);
-      } else {
-        recordAutoUpdateRun(stackRow.id, result.status, operation.id);
-        refreshAutoUpdateNext(stackRow.id, config);
       }
+      const succeeded = result.status === "success" || result.status === "skipped";
+      finishOperation(operation.id, succeeded ? "success" : "failed", succeeded ? 0 : 1);
       await refreshStackAfterOperation(stackRow.id, result.status === "success");
       if (result.status === "success") {
         markUpdateApplied(stackRow.id, config.services, config.excludeServices);
@@ -714,8 +716,6 @@ export function startAutoUpdateOperation(
     } catch (error) {
       appendOutput(operation.id, `[cetus] ${error instanceof Error ? error.message : String(error)}\n`);
       finishOperation(operation.id, "failed", 1);
-      recordAutoUpdateRun(stackRow.id, "failed", operation.id);
-      refreshAutoUpdateNext(stackRow.id, config);
     }
   })();
 

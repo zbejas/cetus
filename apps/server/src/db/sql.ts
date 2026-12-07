@@ -232,4 +232,69 @@ CREATE TABLE IF NOT EXISTS update_queue (
 );
 CREATE INDEX IF NOT EXISTS update_queue_status_idx ON update_queue(status, position);
 CREATE INDEX IF NOT EXISTS update_queue_stack_idx ON update_queue(stack_id);
+CREATE TABLE IF NOT EXISTS task (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  target_mode TEXT NOT NULL DEFAULT 'all',
+  exclude_stack_ids TEXT NOT NULL DEFAULT '[]',
+  schedule_kind TEXT NOT NULL DEFAULT 'cron',
+  timezone TEXT NOT NULL,
+  once_at INTEGER,
+  interval_minutes INTEGER,
+  cron TEXT,
+  update_options TEXT NOT NULL DEFAULT '{}',
+  next_run_at INTEGER,
+  last_run_at INTEGER,
+  last_status TEXT,
+  completed_at INTEGER,
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_enabled_next_idx ON task(enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS task_target (
+  id TEXT PRIMARY KEY NOT NULL,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  stack_id TEXT REFERENCES stack(id) ON DELETE SET NULL,
+  stack_name TEXT NOT NULL DEFAULT '',
+  services TEXT NOT NULL DEFAULT '[]',
+  exclude_services TEXT NOT NULL DEFAULT '[]',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS task_target_task_idx ON task_target(task_id);
+CREATE INDEX IF NOT EXISTS task_target_stack_idx ON task_target(stack_id);
+CREATE TABLE IF NOT EXISTS task_run (
+  id TEXT PRIMARY KEY NOT NULL,
+  task_id TEXT REFERENCES task(id) ON DELETE CASCADE,
+  task_name TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  scheduled_for INTEGER,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  actor_name TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS task_run_task_started_idx ON task_run(task_id, started_at);
+CREATE INDEX IF NOT EXISTS task_run_status_started_idx ON task_run(status, started_at);
+CREATE TABLE IF NOT EXISTS task_run_target (
+  id TEXT PRIMARY KEY NOT NULL,
+  run_id TEXT NOT NULL REFERENCES task_run(id) ON DELETE CASCADE,
+  stack_id TEXT REFERENCES stack(id) ON DELETE SET NULL,
+  stack_name TEXT NOT NULL,
+  host_id TEXT REFERENCES host(id) ON DELETE SET NULL,
+  host_name TEXT NOT NULL,
+  services TEXT NOT NULL DEFAULT '[]',
+  operation_id TEXT,
+  status TEXT NOT NULL,
+  error TEXT,
+  started_at INTEGER,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS task_run_target_run_idx ON task_run_target(run_id);
+CREATE INDEX IF NOT EXISTS task_run_target_operation_idx ON task_run_target(operation_id);
 `;

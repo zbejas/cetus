@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   Box,
   Braces,
+  CalendarClock,
   Check,
   ChevronRight,
   Circle,
@@ -24,6 +25,7 @@ import {
   MoreHorizontal,
   Pencil,
   Play,
+  Plus,
   RefreshCw,
   Rocket,
   RotateCw,
@@ -45,8 +47,10 @@ import { Badge, Button, Dialog, EmptyState, IconButton, Input, PageHeader, Skele
 import { StatusBadge, StatusDot } from "../components/Status";
 import { YamlEditor } from "../components/YamlEditor";
 import { StackLogs } from "../components/StackLogs";
-import { AutoUpdateDialog } from "../components/AutoUpdateDialog";
 import { formatBytes, formatDate, formatPercent, relativeTime, shortId, titleCase } from "../lib/format";
+import { finishedTaskText, formatTaskDate, scheduleText } from "../lib/taskSchedule";
+import { TASK_ACTION_LABELS } from "@shared/tasks";
+import type { TaskSummary } from "@shared/tasks";
 import type { HostSummary, ServiceState } from "@shared/types";
 
 type DockTab = "logs" | "events" | "stats" | "console";
@@ -62,6 +66,8 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
   const canExec = can(scopes, "containers:exec");
   const canDelete = can(scopes, "stacks:delete");
   const canAudit = can(scopes, "audit:read");
+  const canReadTasks = can(scopes, "tasks:read");
+  const canWriteTasks = can(scopes, "tasks:write");
   const updateErrors = stack?.updateCheck?.services.filter((service) => service.error).length ?? 0;
   const remoteStack = Boolean(stack && (stack.hostKind !== "local" || stack.hostId !== "host-local"));
   const envRedacted = Boolean(stack?.envRedacted);
@@ -94,7 +100,6 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
   const [operationId, setOperationId] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
-  const [autoUpdateOpen, setAutoUpdateOpen] = useState(false);
   const dockRef = useRef<HTMLElement | null>(null);
   const operationOutputRef = useRef<HTMLPreElement | null>(null);
   const operationOutputPinned = useRef(true);
@@ -329,6 +334,10 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
   }
 
   const stackOperations = (operations.data ?? []).filter((operation) => operation.stackId === stackId);
+  const scheduledTasks: TaskSummary[] = stack?.scheduledTasks ?? [];
+  const nextScheduledTask = [...scheduledTasks]
+    .filter((task) => task.enabled && task.nextRunAt)
+    .sort((a, b) => new Date(a.nextRunAt!).getTime() - new Date(b.nextRunAt!).getTime())[0] ?? null;
 
   if (stackQuery.isLoading) {
     return (
@@ -460,25 +469,73 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
           <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 360 }}>{stack.dir}/{stack.composeFile}</span>
           <button className="btn btn-ghost btn-sm" style={{ padding: 0, width: 24 }} onClick={() => copy(`${stack.dir}/${stack.composeFile}`, "Path copied")} aria-label="Copy compose path"><Copy size={11} /></button>
         </span>
-        <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}>
-          <span className="muted">Auto-update</span>
-          <button
-            type="button"
-            className="auto-update-chip"
-            data-on={Boolean(stack.effectiveAutoUpdate?.enabled)}
-            onClick={() => setAutoUpdateOpen(true)}
-            disabled={!canWrite}
-            title={canWrite ? "Configure auto-update" : scopeReason("stacks:write")}
-          >
-            <RefreshCw size={11} />
-            {stack.autoUpdateSource === "global"
-              ? "Global"
-              : stack.autoUpdateSource === "custom"
-                ? "Custom"
-                : "Off"}
-          </button>
-        </span>
       </div>
+
+      <section className="surface-soft stack-tasks" aria-label="Scheduled tasks">
+        <div className="stack-tasks-head">
+          <div className="stack-tasks-title">
+            <CalendarClock size={13} />
+            <strong>Scheduled tasks</strong>
+            <Badge>{scheduledTasks.length}</Badge>
+            {nextScheduledTask ? (
+              <span className="stack-tasks-next">
+                Next {formatTaskDate(nextScheduledTask.nextRunAt, nextScheduledTask.schedule.timezone, true)}
+              </span>
+            ) : null}
+          </div>
+          {canWriteTasks ? (
+            <Link
+              to="/tasks"
+              search={{ stackId: stack.id, new: 1 }}
+              className="btn btn-ghost btn-sm"
+            >
+              <Plus size={12} /> New task
+            </Link>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled
+              aria-disabled="true"
+              aria-label={`New task. ${scopeReason("tasks:write")}`}
+              title={scopeReason("tasks:write")}
+            >
+              <Plus size={12} /> New task
+            </Button>
+          )}
+        </div>
+        {scheduledTasks.length === 0 ? (
+          <div className="stack-tasks-empty">
+            {canWriteTasks
+              ? "No tasks touch this stack. Create one to update images or start or stop it on a schedule."
+              : "No tasks touch this stack."}
+          </div>
+        ) : (
+          <div className="stack-task-list">
+            {scheduledTasks.map((task) => {
+              const schedule = scheduleText(task.schedule);
+              return (
+                <div className="stack-task-row" key={task.id}>
+                  <span className="task-action-badge" data-action={task.action}>{TASK_ACTION_LABELS[task.action]}</span>
+                  {canReadTasks ? (
+                    <Link to="/tasks" search={{ task: task.id }} className="stack-task-name">{task.name}</Link>
+                  ) : (
+                    <span className="stack-task-name">{task.name}</span>
+                  )}
+                  <span className="stack-task-schedule">{schedule}</span>
+                  <span className="stack-task-run">
+                    {task.enabled && task.nextRunAt
+                      ? formatTaskDate(task.nextRunAt, task.schedule.timezone, true)
+                      : task.completedAt
+                        ? finishedTaskText(task)
+                        : "Paused"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {operationId && operation.data ? (
         <div className="surface" style={{ marginBottom: 14, borderColor: operation.data.status === "failed" ? "var(--danger)" : "var(--accent-line)", overflow: "hidden" }}>
@@ -1058,20 +1115,6 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
           </div>
         )}
       </Dialog>
-
-      <AutoUpdateDialog
-        stack={stack}
-        open={autoUpdateOpen}
-        onClose={() => setAutoUpdateOpen(false)}
-        onSaved={() => {
-          void queryClient.invalidateQueries({ queryKey: ["stack", stackId] });
-          void queryClient.invalidateQueries({ queryKey: ["stacks"] });
-        }}
-        onStarted={(started) => {
-          setOperationId(started.id);
-          void queryClient.invalidateQueries({ queryKey: ["stack", stackId] });
-        }}
-      />
 
       <Dialog
         open={deleteOpen}

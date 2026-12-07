@@ -27,6 +27,8 @@ export const ALL_SCOPES = [
   "terminal:container",
   "updates:read",
   "updates:apply",
+  "tasks:read",
+  "tasks:write",
   "notifications:read",
   "notifications:write",
   "users:read",
@@ -58,6 +60,7 @@ export const VIEWER_SCOPES: Scope[] = [
   "logs:read",
   "metrics:read",
   "updates:read",
+  "tasks:read",
   "notifications:read",
 ];
 
@@ -70,6 +73,7 @@ export const OPERATOR_SCOPES: Scope[] = [
   "secrets:reveal",
   "images:write",
   "updates:apply",
+  "tasks:write",
   "terminal:container",
 ];
 

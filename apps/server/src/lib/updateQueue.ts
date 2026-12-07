@@ -1,16 +1,20 @@
 import crypto from "node:crypto";
 import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
-import type { Actor, AutoUpdateConfig, UpdateQueueEntry, UpdateQueueView } from "@shared/types.ts";
+import type { Actor, UpdateQueueEntry, UpdateQueueView } from "@shared/types.ts";
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { getHostRow } from "./hosts.ts";
 import { getStackRow } from "./stacks.ts";
-import { manualAutoUpdateConfig } from "./autoUpdateConfig.ts";
-import { readGlobalAutoUpdate } from "./globalAutoUpdate.ts";
 import { readAutoUpdateCooldown } from "./autoUpdateState.ts";
 import { pendingUpdateServices } from "./updateCheckState.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
-import { getOperation, startAutoUpdateOperation } from "./operations.ts";
+import {
+  getOperation,
+  manualUpdateRunConfig,
+  normalizeUpdateRunConfig,
+  startAutoUpdateOperation,
+  type UpdateRunConfig,
+} from "./operations.ts";
 import { onOperationFinished } from "./operationEvents.ts";
 
 type QueueRow = typeof schema.updateQueue.$inferSelect;
@@ -32,11 +36,11 @@ function queueConcurrency() {
   return Math.max(1, Math.min(8, Math.floor(configured)));
 }
 
-function parseConfig(row: QueueRow): AutoUpdateConfig {
+function parseConfig(row: QueueRow): UpdateRunConfig {
   try {
-    return JSON.parse(row.config) as AutoUpdateConfig;
+    return normalizeUpdateRunConfig(JSON.parse(row.config) as Partial<UpdateRunConfig>);
   } catch {
-    return manualAutoUpdateConfig(null, readGlobalAutoUpdate());
+    return manualUpdateRunConfig();
   }
 }
 
@@ -85,7 +89,7 @@ export function getUpdateQueueEntry(id: string) {
 }
 
 export function enqueueUpdateQueue(input: {
-  stacks: Array<{ stackId: string; config: AutoUpdateConfig }>;
+  stacks: Array<{ stackId: string; config: UpdateRunConfig }>;
   actorName: string;
   trigger: "manual" | "bulk";
 }) {

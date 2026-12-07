@@ -20,10 +20,10 @@ import {
   Zap,
 } from "lucide-react";
 import type { AuditEntry, DashboardData, HostSummary, StackSummary } from "@shared/types";
+import type { TaskSummary } from "@shared/tasks";
 import { useApplyAllUpdates, useCheckAllUpdates, useDashboard, useMe, useScanStacks } from "../lib/queries";
 import { can, scopeReason } from "../lib/api";
-import { scheduleLabel } from "../lib/autoUpdate";
-import { GlobalAutoUpdateDialog } from "../components/GlobalAutoUpdateDialog";
+import { formatTaskDate } from "../lib/taskSchedule";
 import { FleetUpdateQueuePanel } from "../components/FleetUpdateQueuePanel";
 import { useToast } from "../components/Toast";
 import { StatusBadge, StatusDot } from "../components/Status";
@@ -44,13 +44,13 @@ export function DashboardPage() {
   const me = useMe();
   const canWrite = can(me.data?.actor.scopes, "stacks:write");
   const canApply = can(me.data?.actor.scopes, "updates:apply");
-  const canConfigure = can(me.data?.actor.scopes, "settings:write");
+  const canReadTasks = can(me.data?.actor.scopes, "tasks:read");
+  const canWriteTasks = can(me.data?.actor.scopes, "tasks:write");
   const writeReason = scopeReason("stacks:write");
   const toast = useToast();
   const navigate = useNavigate();
   const data = dashboard.data;
   const [refreshing, setRefreshing] = useState(false);
-  const [scheduleOpen, setScheduleOpen] = useState(false);
   const handlingNewStack = useRef(false);
 
   async function refreshDashboard() {
@@ -198,6 +198,9 @@ export function DashboardPage() {
   const stacksPercent = totals.stacks > 0 ? (totals.running / totals.stacks) * 100 : 0;
   const hostNoun = totals.hosts === 1 ? "host" : "hosts";
   const stackNoun = totals.stacks === 1 ? "stack" : "stacks";
+  const nextUpdateTask = data.nextUpdateTask ?? [...(data.scheduledTasks ?? [])]
+    .filter((task) => task.action === "update" && task.enabled && task.nextRunAt)
+    .sort((a, b) => new Date(a.nextRunAt!).getTime() - new Date(b.nextRunAt!).getTime())[0] ?? null;
 
   function openFirstHost() {
     const host = hosts[0];
@@ -340,12 +343,13 @@ export function DashboardPage() {
             failures={data.updateFailures ?? []}
             checking={updateCheck.isPending}
             onCheck={() => void checkForUpdates()}
-            globalAutoUpdate={data.globalAutoUpdate}
+            nextUpdateTask={nextUpdateTask}
+            canReadTasks={canReadTasks}
+            canWriteTasks={canWriteTasks}
+            onOpenTasks={() => navigate({ to: "/tasks" })}
             canApply={canApply}
-            canConfigure={canConfigure}
             updating={applyAll.isPending}
             onUpdateAll={() => void updateAll()}
-            onConfigureSchedule={() => setScheduleOpen(true)}
           />
           <FleetUpdateQueuePanel />
           <QuickActionsPanel
@@ -360,11 +364,6 @@ export function DashboardPage() {
           <ActivityPanel activity={data.activity} />
         </div>
       </div>
-      <GlobalAutoUpdateDialog
-        open={scheduleOpen}
-        config={data.globalAutoUpdate}
-        onClose={() => setScheduleOpen(false)}
-      />
     </div>
   );
 }
@@ -700,12 +699,13 @@ function UpdateQueuePanel({
   failures,
   checking,
   onCheck,
-  globalAutoUpdate,
+  nextUpdateTask,
+  canReadTasks,
+  canWriteTasks,
+  onOpenTasks,
   canApply,
-  canConfigure,
   updating,
   onUpdateAll,
-  onConfigureSchedule,
 }: {
   updates: DashboardData["updates"];
   checkedAt: string | null;
@@ -713,12 +713,13 @@ function UpdateQueuePanel({
   failures: NonNullable<DashboardData["updateFailures"]>;
   checking: boolean;
   onCheck: () => void;
-  globalAutoUpdate: DashboardData["globalAutoUpdate"];
+  nextUpdateTask: TaskSummary | null;
+  canReadTasks: boolean;
+  canWriteTasks: boolean;
+  onOpenTasks: () => void;
   canApply: boolean;
-  canConfigure: boolean;
   updating: boolean;
   onUpdateAll: () => void;
-  onConfigureSchedule: () => void;
 }) {
   const [failuresOpen, setFailuresOpen] = useState(false);
 
@@ -738,12 +739,12 @@ function UpdateQueuePanel({
           <Button
             size="sm"
             variant="ghost"
-            onClick={onConfigureSchedule}
-            disabled={!canConfigure}
-            aria-disabled={!canConfigure}
-            title={canConfigure ? scheduleLabel(globalAutoUpdate) : scopeReason("settings:write")}
+            onClick={onOpenTasks}
+            disabled={!canReadTasks}
+            aria-disabled={!canReadTasks}
+            title={canReadTasks ? "Open scheduled tasks" : scopeReason("tasks:read")}
           >
-            <CalendarClock size={13} /> Schedule
+            <CalendarClock size={13} /> Manage schedule
           </Button>
           <Button
             size="sm"
@@ -765,7 +766,30 @@ function UpdateQueuePanel({
         </div>
       </div>
       <div style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)", color: "var(--muted)", fontSize: 11 }}>
-        Global auto-update: <strong style={{ color: "var(--text-soft)", fontWeight: 600 }}>{scheduleLabel(globalAutoUpdate)}</strong>. Per-stack schedules and service exclusions override it.
+        {nextUpdateTask ? (
+          <>
+            Next update:{" "}
+            <Link
+              to="/tasks"
+              search={{ task: nextUpdateTask.id }}
+              style={{ color: "var(--text-soft)", fontWeight: 600 }}
+              title={canReadTasks ? "Open the scheduled update task" : scopeReason("tasks:read")}
+            >
+              {nextUpdateTask.name}
+            </Link>{" "}
+            · {formatTaskDate(nextUpdateTask.nextRunAt, nextUpdateTask.schedule.timezone, true)}
+          </>
+        ) : canWriteTasks ? (
+          <>
+            No scheduled update task.{" "}
+            <Link to="/tasks" search={{ new: 1 }} style={{ color: "var(--text-soft)", fontWeight: 600 }}>
+              Create an update task
+            </Link>
+            .
+          </>
+        ) : (
+          <>No scheduled update task.</>
+        )}
       </div>
 
       {updates.length === 0 ? (

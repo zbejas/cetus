@@ -1,3 +1,5 @@
+import type { TaskSummary } from "./tasks.ts";
+
 export type Role = "admin" | "operator" | "viewer";
 
 export interface SessionUser {
@@ -65,8 +67,6 @@ export interface AutoUpdateConfig {
   healthGraceSeconds?: number;
 }
 
-export type AutoUpdateSource = "global" | "custom" | "off";
-
 export interface StackMetadata {
   displayName?: string;
   description?: string;
@@ -74,7 +74,6 @@ export interface StackMetadata {
   icon?: string;
   urls?: { label: string; url: string }[];
   projectName?: string;
-  autoUpdate?: AutoUpdateConfig;
 }
 
 export interface StackSummary {
@@ -119,13 +118,6 @@ export interface SnapshotInfo {
   hash: string;
   size: number;
   createdAt: string;
-}
-
-export interface AutoUpdateState {
-  nextRunAt: string | null;
-  lastRunAt: string | null;
-  lastStatus: string | null;
-  lastOperationId: string | null;
 }
 
 export interface UpdateCheckService {
@@ -180,11 +172,8 @@ export interface StackDetail extends StackSummary {
   snapshots: SnapshotInfo[];
   profiles: string[];
   host: HostSummary;
-  autoUpdateState?: AutoUpdateState;
   updateCheck?: UpdateCheckResult | null;
-  globalAutoUpdate?: AutoUpdateConfig;
-  effectiveAutoUpdate?: AutoUpdateConfig | null;
-  autoUpdateSource?: AutoUpdateSource;
+  scheduledTasks?: TaskSummary[];
 }
 
 export type OperationType =
@@ -283,7 +272,8 @@ export interface DashboardData {
   updatesCheckedAt?: string | null;
   updatesFailed?: number;
   updateFailures?: UpdateCheckFailure[];
-  globalAutoUpdate: AutoUpdateConfig;
+  scheduledTasks: TaskSummary[];
+  nextUpdateTask?: TaskSummary | null;
 }
 
 export interface BulkUpdateResult {

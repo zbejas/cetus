@@ -1,6 +1,6 @@
 # Cetus decision log
 
-- **As of:** 2026-11-24
+- **As of:** 2026-12-07
 - **Scope:** product, architecture, security, and delivery decisions locked during planning
 - **Status:** decisions are binding for v1 unless a later entry supersedes them
 
@@ -68,18 +68,26 @@
 | O2 | Metrics are sampled every 10 seconds and kept for 24 hours, with 1-minute SQLite rollups | Useful history without a time-series database. |
 | O3 | Docker events are kept in a 10,000-event ring per host and merged with audit | Useful activity feed without unbounded storage. |
 | O4 | Health uses Docker health plus optional HTTP and TCP probes | Covers both container and application health. |
-| O5 | Auto-update is opt-in with a fleet default plus per-stack cron, timezone, and service exclusions | Operator control. The default is off, and explicit stack metadata wins. |
+| O5 | One Tasks model owns every stack schedule: update, start, stop, restart, and down | One reviewable target, timezone, and options surface. The former fleet default and stack overrides are migrated once and then ignored. |
 | O6 | Failed updates roll back to previous image IDs and alert | Safer than leaving a broken stack running. |
-| O7 | Update checks run every 6 hours with cache and jitter | Timely without hammering registries. |
+| O7 | Update checks run 15 seconds after boot and every 6 hours, with a one-hour cache guard per stack | Timely without hammering registries on restarts. |
 | O8 | Private registries use host Docker config plus encrypted overrides | Works with existing credentials and supports exceptions. |
 | O9 | Notifications are per-user with admin defaults | Multi-user routing without a single global firehose. |
 | O10 | Channels are ntfy, SMTP, Discord, Slack, Telegram, and generic webhook | Covers the operator's requested set. |
 | O11 | Backup is local scheduled plus download and restore | Simple, inspectable, no cloud dependency. |
 | O12 | System df is included; guided prune is post-v1 | Prune needs its own preview and confirmation surface. |
 | O13 | Standalone containers are inventoried and read-only | The operator wants edits limited to containers and stacks that Cetus owns. Keeps Compose primary and avoids lifecycle changes outside the stack directory. |
-| O14 | The Cetus worker stack is hidden from fleet lists, sweeps, and bulk updates | Cetus must not update the process that runs Cetus. Direct stack URLs still work. |
+| O14 | The Cetus worker stack is hidden from fleet lists, sweeps, and bulk updates | Keeps routine fleet views and bulk actions from touching worker infrastructure. Update tasks can still target it through the worker self-update path. |
 | O15 | Remote stack files use explicit `compose.write` and delete messages with base hash checks | Worker remains the source of truth, and stale edits are rejected instead of overwriting. |
 | O16 | Docker prune and resource removal are exposed with explicit confirmation and audit | Operators can reclaim space from the UI; destructive actions use scoped, structured commands instead of a shell. |
+| O17 | Task targets are `all` with live resolution and exclusions, or `selected` with exact stack ids | All-stack tasks pick up new stacks without editing. Selected tasks are predictable and can narrow services per stack. |
+| O18 | A once task missed while offline runs once on the next boot; a recurring task records the miss and waits for the next occurrence | One-time work should not be lost. Recurring work should not stampede the fleet after downtime. |
+| O19 | Down is selected-stack only, requires acknowledgement, and runs `compose down --remove-orphans` | Removes containers and project networks, keeps volumes and stack files, and keeps Cetus from removing itself. |
+| O20 | Lifecycle tasks exclude Cetus manager and worker stacks; update tasks may target them through detached self-update | Stopping the manager from its own operation kills the scheduler. The detached helper makes image updates safe. |
+| O21 | `tasks:read` is in the viewer role; `tasks:write` is in the operator role; the UI hides write actions without it | Scheduling is an operational action, not a settings or identity privilege. |
+| O22 | Legacy schedule migration is one-time, marked by `tasks.migratedAt`, with a stored `tasks.migrationReport` | No repeated imports, visible skipped entries, and no silent second schedule model. |
+| O23 | Update targets are concurrent up to `CETUS_TASK_CONCURRENCY`; lifecycle targets are sequential; runs keep 30 days and the newest 200 per task | Bounds pull bursts and disk growth while keeping enough history to inspect failures. |
+| O24 | Tasks do not run shell commands or chain actions in v1, and there are no task MCP tools in v1 | Keeps the action set structured, auditable, and aligned with the existing operation model. |
 
 ## Delivery
 
@@ -100,9 +108,11 @@
 
 ## Superseded decisions
 
-None yet.
+The former fleet-default plus stack-override auto-update schedule model is superseded by O5 and O17-O24. Legacy `settings.autoUpdate` and `cetus.json` `autoUpdate` values are migration input only; they are not read after the Tasks migration. The update execution, health gate, rollback, and registry decisions O6-O8 remain current.
 
 ## Related docs
 
+- [Tasks](tasks.md)
+- [Updates](updates.md)
 - [Competitive comparison](competitive.md)
 - [Docs index](README.md)

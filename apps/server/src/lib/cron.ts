@@ -76,6 +76,7 @@ function zonedParts(date: Date, timeZone: string) {
     }).formatToParts(date);
     const map = new Map(parts.map((part) => [part.type, part.value]));
     return {
+      year: Number(map.get("year")),
       minute: Number(map.get("minute")),
       hour: Number(map.get("hour")) % 24,
       day: Number(map.get("day")),
@@ -103,17 +104,104 @@ export function cronMatches(expression: string, date: Date, timeZone: string) {
   return dayMatches || weekdayMatches;
 }
 
-export function nextCronDate(expression: string, timeZone: string, from = new Date(), horizonDays = 40) {
-  if (!parseCron(expression)) return null;
-  const cursor = new Date(from.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-  const limit = horizonDays * 24 * 60;
-  for (let index = 0; index < limit; index += 1) {
-    if (cronMatches(expression, cursor, timeZone)) return cursor.toISOString();
-    cursor.setMinutes(cursor.getMinutes() + 1);
+export function nextCronDate(expression: string, timeZone: string, from = new Date(), horizonDays = 366 * 8) {
+  const cron = parseCron(expression);
+  if (!cron) return null;
+  const start = new Date(from.getTime());
+  start.setSeconds(0, 0);
+  start.setMinutes(start.getMinutes() + 1);
+  const startParts = zonedParts(start, timeZone);
+  if (!startParts) return null;
+  const startDay = Date.UTC(startParts.year, startParts.month - 1, startParts.day);
+  const hours = Array.from(cron.hour.values).sort((a, b) => a - b);
+  const minutes = Array.from(cron.minute.values).sort((a, b) => a - b);
+
+  for (let dayOffset = 0; dayOffset <= horizonDays; dayOffset += 1) {
+    const day = new Date(startDay + dayOffset * 86_400_000);
+    const year = day.getUTCFullYear();
+    const month = day.getUTCMonth() + 1;
+    const dayOfMonth = day.getUTCDate();
+    if (!cron.month.values.has(month)) continue;
+
+    const weekday = day.getUTCDay();
+    const dayMatches = cron.dayOfMonth.values.has(dayOfMonth);
+    const weekdayMatches = cron.dayOfWeek.values.has(weekday);
+    const dateMatches = cron.dayOfMonth.wildcard && cron.dayOfWeek.wildcard
+      ? true
+      : cron.dayOfMonth.wildcard
+        ? weekdayMatches
+        : cron.dayOfWeek.wildcard
+          ? dayMatches
+          : dayMatches || weekdayMatches;
+    if (!dateMatches) continue;
+
+    for (const hour of hours) {
+      for (const minute of minutes) {
+        for (const candidate of wallTimeCandidates(year, month, dayOfMonth, hour, minute, timeZone)) {
+          if (candidate.getTime() >= start.getTime()) return candidate.toISOString();
+        }
+      }
+    }
   }
   return null;
+}
+
+function zoneOffsetMs(date: Date, timeZone: string) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour12: false,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).formatToParts(date);
+    const map = new Map(parts.map((part) => [part.type, part.value]));
+    const asUTC = Date.UTC(
+      Number(map.get("year")),
+      Number(map.get("month")) - 1,
+      Number(map.get("day")),
+      Number(map.get("hour")) % 24,
+      Number(map.get("minute")),
+      Number(map.get("second")),
+    );
+    return asUTC - date.getTime();
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function wallTimeCandidates(year: number, month: number, day: number, hour: number, minute: number, timeZone: string) {
+  const naive = Date.UTC(year, month - 1, day, hour, minute);
+  const offsets = new Set<number>();
+  let guess = naive;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const offset = zoneOffsetMs(new Date(guess), timeZone);
+    if (Number.isNaN(offset)) return [];
+    offsets.add(offset);
+    guess = naive - offset;
+  }
+  const finalOffset = zoneOffsetMs(new Date(guess), timeZone);
+  if (!Number.isNaN(finalOffset)) offsets.add(finalOffset);
+
+  const candidates: Date[] = [];
+  for (const offset of offsets) {
+    const candidate = new Date(naive - offset);
+    const parts = zonedParts(candidate, timeZone);
+    if (
+      parts
+      && parts.year === year
+      && parts.month === month
+      && parts.day === day
+      && parts.hour === hour
+      && parts.minute === minute
+    ) {
+      candidates.push(candidate);
+    }
+  }
+  return candidates.sort((a, b) => a.getTime() - b.getTime());
 }
 
 export function cronToDailyTime(expression: string) {

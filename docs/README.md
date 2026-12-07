@@ -22,7 +22,8 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 | [decisions.md](decisions.md) | Locked product, architecture, security, and delivery decisions | You need to know why a choice was made |
 | [worker.md](worker.md) | Worker enrollment, protocol, current capabilities, and limits | You are connecting a remote Docker host |
 | [logs.md](logs.md) | Fleet log viewer behavior, streaming path, and limits | You are working on logs or comparing Dozzle |
-| [updates.md](updates.md) | Registry digest checks, auto-update schedules, health gate, rollback, and worker flow | You are working on update checks or scheduled rollouts |
+| [tasks.md](tasks.md) | Unified schedules, actions, targets, catch-up, concurrency, run history, scopes, migration | You are changing scheduling, task runs, or automation |
+| [updates.md](updates.md) | Registry digest checks, update execution, health gate, rollback, manual queue, and worker flow | You are working on image updates or update checks |
 | [settings.md](settings.md) | Bootstrap environment, database settings, users, invites, OIDC, SMTP, notifications, palettes, API, and restart boundaries | You are deploying or changing instance configuration |
 | [releases.md](releases.md) | Version bumps, CI, release workflow, GHCR image tags, manual rebuilds | You are shipping or changing release automation |
 
@@ -32,6 +33,7 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 |---|---|
 | New to the project | Root [README](../README.md), then [architecture.md](architecture.md), then [development.md](development.md) |
 | Building the backend | [architecture.md](architecture.md), then [api.md](api.md), then [decisions.md](decisions.md) |
+| Building scheduling or automation | [architecture.md](architecture.md), then [tasks.md](tasks.md), then [updates.md](updates.md) |
 | Building the UI | [architecture.md](architecture.md), then [development.md](development.md), then the page under `apps/web/src/pages/` |
 | Operating a deployment | [settings.md](settings.md), then [backups.md](backups.md), then the manager and worker compose files |
 | Connecting a worker | [worker.md](worker.md), then [architecture.md](architecture.md) |
@@ -59,6 +61,7 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 - [Backups](backups.md)
 - [Worker mode](worker.md)
 - [Fleet logs](logs.md)
+- [Tasks](tasks.md)
 - [Updates](updates.md)
 - [Settings](settings.md)
 - [Releases](releases.md)

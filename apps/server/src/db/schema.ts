@@ -254,6 +254,79 @@ export const updateQueue = sqliteTable("update_queue", {
   index("update_queue_stack_idx").on(table.stackId),
 ]);
 
+export const task = sqliteTable("task", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  action: text("action").$type<"update" | "start" | "stop" | "restart" | "down">().notNull(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  targetMode: text("target_mode").$type<"all" | "selected">().notNull().default("all"),
+  excludeStackIds: text("exclude_stack_ids").notNull().default("[]"),
+  scheduleKind: text("schedule_kind").$type<"once" | "interval" | "cron">().notNull().default("cron"),
+  timezone: text("timezone").notNull(),
+  onceAt: integer("once_at", { mode: "timestamp" }),
+  intervalMinutes: integer("interval_minutes"),
+  cron: text("cron"),
+  updateOptions: text("update_options").notNull().default("{}"),
+  nextRunAt: integer("next_run_at", { mode: "timestamp" }),
+  lastRunAt: integer("last_run_at", { mode: "timestamp" }),
+  lastStatus: text("last_status").$type<"running" | "success" | "partial" | "failed" | "skipped" | "missed" | "interrupted">(),
+  completedAt: integer("completed_at", { mode: "timestamp" }),
+  createdBy: text("created_by").notNull().default("system"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+}, (table) => [
+  index("task_enabled_next_idx").on(table.enabled, table.nextRunAt),
+]);
+
+export const taskTarget = sqliteTable("task_target", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id").notNull().references(() => task.id, { onDelete: "cascade" }),
+  stackId: text("stack_id").references(() => stack.id, { onDelete: "set null" }),
+  stackName: text("stack_name").notNull().default(""),
+  services: text("services").notNull().default("[]"),
+  excludeServices: text("exclude_services").notNull().default("[]"),
+  position: integer("position").notNull().default(0),
+}, (table) => [
+  index("task_target_task_idx").on(table.taskId),
+  index("task_target_stack_idx").on(table.stackId),
+]);
+
+export const taskRun = sqliteTable("task_run", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id").references(() => task.id, { onDelete: "cascade" }),
+  taskName: text("task_name").notNull(),
+  trigger: text("trigger").$type<"schedule" | "manual">().notNull(),
+  status: text("status").$type<"running" | "success" | "partial" | "failed" | "skipped" | "missed" | "interrupted">().notNull(),
+  scheduledFor: integer("scheduled_for", { mode: "timestamp" }),
+  startedAt: integer("started_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+  finishedAt: integer("finished_at", { mode: "timestamp" }),
+  actorName: text("actor_name").notNull(),
+  summary: text("summary").notNull().default(""),
+  error: text("error"),
+}, (table) => [
+  index("task_run_task_started_idx").on(table.taskId, table.startedAt),
+  index("task_run_status_started_idx").on(table.status, table.startedAt),
+]);
+
+export const taskRunTarget = sqliteTable("task_run_target", {
+  id: text("id").primaryKey(),
+  runId: text("run_id").notNull().references(() => taskRun.id, { onDelete: "cascade" }),
+  stackId: text("stack_id").references(() => stack.id, { onDelete: "set null" }),
+  stackName: text("stack_name").notNull(),
+  hostId: text("host_id").references(() => host.id, { onDelete: "set null" }),
+  hostName: text("host_name").notNull(),
+  services: text("services").notNull().default("[]"),
+  operationId: text("operation_id"),
+  status: text("status").$type<"queued" | "running" | "success" | "failed" | "skipped" | "interrupted">().notNull(),
+  error: text("error"),
+  startedAt: integer("started_at", { mode: "timestamp" }),
+  finishedAt: integer("finished_at", { mode: "timestamp" }),
+}, (table) => [
+  index("task_run_target_run_idx").on(table.runId),
+  index("task_run_target_operation_idx").on(table.operationId),
+]);
+
 export const schema = {
   user,
   session,
@@ -274,4 +347,8 @@ export const schema = {
   backup,
   snapshot,
   updateQueue,
+  task,
+  taskTarget,
+  taskRun,
+  taskRunTarget,
 };

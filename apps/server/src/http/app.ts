@@ -44,10 +44,8 @@ import {
   listRegistryCredentials,
   updateRegistryCredential,
 } from "../lib/registries.ts";
-import { readAutoUpdateState, recordAutoUpdateRun, refreshAutoUpdateNext, setAutoUpdateCooldown } from "../lib/autoUpdateState.ts";
-import { manualAutoUpdateConfig, resolveAutoUpdate } from "../lib/autoUpdateConfig.ts";
-import { readGlobalAutoUpdate } from "../lib/globalAutoUpdate.ts";
-import { startAutoUpdateScheduler, startBackupScheduler, startRetentionScheduler, startUpdateCheckScheduler } from "../lib/scheduler.ts";
+import { setAutoUpdateCooldown } from "../lib/autoUpdateState.ts";
+import { startBackupScheduler, startRetentionScheduler, startUpdateCheckScheduler } from "../lib/scheduler.ts";
 import {
   enqueueUpdateQueue,
   getUpdateQueueEntry,
@@ -93,7 +91,6 @@ import {
   getStackDetail,
   getStackRow,
   listStacks,
-  readMetadata,
   restoreSnapshot,
   validateStackMetadata,
   saveStackFiles,
@@ -105,6 +102,7 @@ import {
   finishOperation,
   getOperation,
   listOperations,
+  manualUpdateRunConfig,
   reconcileSelfUpdates,
   refreshStackAfterOperation,
   startAutoUpdateOperation,
@@ -112,6 +110,21 @@ import {
   startDeleteOperation,
   startWorkerSelfUpdateOperation,
 } from "../lib/operations.ts";
+import {
+  createTask,
+  deleteTask,
+  getTaskDetail,
+  listDashboardTasks,
+  listTaskRuns,
+  listTasks,
+  listTasksForStack,
+  previewTask,
+  runTaskNow,
+  setTaskEnabled,
+  updateTask,
+} from "../lib/tasks.ts";
+import { migrateAutoUpdateSchedules } from "../lib/taskMigration.ts";
+import { startTaskScheduler } from "../lib/taskScheduler.ts";
 import { initializeSelfInfo } from "../lib/selfInfo.ts";
 import { getStats, refreshStats, startStatsSampler } from "../lib/docker.ts";
 import {
@@ -797,11 +810,10 @@ function filterUpdateQueueForActor(actor: Actor) {
 
 async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<BulkUpdateResult> {
   const stacks = filterStacksForActor(actor, await listStacks());
-  const global = readGlobalAutoUpdate();
   const started: BulkUpdateResult["started"] = [];
   const queued: BulkUpdateResult["queued"] = [];
   const skipped: BulkUpdateResult["skipped"] = [];
-  const pending: Array<{ stackId: string; config: ReturnType<typeof manualAutoUpdateConfig> }> = [];
+  const pending: Array<{ stackId: string; config: ReturnType<typeof manualUpdateRunConfig> }> = [];
   const names = new Map<string, string>();
   const seen = new Set<string>();
 
@@ -826,14 +838,11 @@ async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<Bul
       skipped.push({ stackId: stack.id, stackName: stack.displayName, reason: "Another operation is already running." });
       continue;
     }
-    const config = manualAutoUpdateConfig(readMetadata(row), global);
+    const config = manualUpdateRunConfig();
     const check = readUpdateCheck(row.id);
-    const selected = config.services?.length ? new Set(config.services) : null;
     const excluded = new Set(config.excludeServices ?? []);
     const actionable = check?.services.some((service) =>
-      service.updateAvailable
-      && (!selected || selected.has(service.service))
-      && !excluded.has(service.service),
+      service.updateAvailable && !excluded.has(service.service),
     ) ?? false;
     if (!actionable) {
       skipped.push({
@@ -1184,9 +1193,12 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
     case "apply_update": {
       const row = mcpStack(actor, args.stackId);
       try {
-        return startAutoUpdateOperation(row.id, actor, undefined, { trigger: "manual" });
+        return startAutoUpdateOperation(row.id, actor, undefined, {
+          config: manualUpdateRunConfig(),
+          trigger: "manual",
+        });
       } catch (error) {
-        throw new ApiError(422, "auto_update_unavailable", error instanceof Error ? error.message : "Auto-update is not configured.");
+        throw new ApiError(422, "auto_update_unavailable", error instanceof Error ? error.message : "The update could not start.");
       }
     }
     case "apply_all_updates":
@@ -1396,29 +1408,13 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
           clearRemoteStackDeleting(operation.hostId, operation.stackName);
         }
       }
-      const autoState = readAutoUpdateState(operation.stackId);
-      if (autoState.lastOperationId === operation.id) {
-        if (message.rateLimited === true || isRateLimitError(operation.output ?? "")) {
-          setAutoUpdateCooldown(pullRateLimitBackoffMinutes());
-          recordAutoUpdateRun(operation.stackId, "rate-limited", operation.id);
-          const row = getStackRow(operation.stackId);
-          if (row) {
-            const autoConfig = resolveAutoUpdate(readMetadata(row), readGlobalAutoUpdate()).config;
-            refreshAutoUpdateNext(row.id, autoConfig);
-          }
-        } else {
-          const autoStatus = typeof message.autoUpdateStatus === "string" ? message.autoUpdateStatus : status;
-          recordAutoUpdateRun(operation.stackId, autoStatus, operation.id);
-          const row = getStackRow(operation.stackId);
-          if (row) {
-            const autoConfig = resolveAutoUpdate(readMetadata(row), readGlobalAutoUpdate()).config;
-            refreshAutoUpdateNext(row.id, autoConfig);
-            if (autoStatus === "success") {
-              markUpdateApplied(row.id, autoConfig?.services, autoConfig?.excludeServices);
-            }
-          }
-        }
-      } else if (status === "success" && operation.type === "update") {
+      if (message.rateLimited === true || isRateLimitError(operation.output ?? "")) {
+        setAutoUpdateCooldown(pullRateLimitBackoffMinutes());
+      }
+      const taskTarget = db.select({ id: schema.taskRunTarget.id }).from(schema.taskRunTarget)
+        .where(eq(schema.taskRunTarget.operationId, operation.id))
+        .get();
+      if (status === "success" && operation.type === "update" && !taskTarget) {
         markUpdateApplied(operation.stackId);
       }
       await refreshStackAfterOperation(operation.stackId, Boolean(message.deployed));
@@ -1623,6 +1619,7 @@ export async function createApp() {
   applyManagerRegistryConfig();
   await initializeSelfInfo();
   await reconcileSelfUpdates();
+  migrateAutoUpdateSchedules();
 
   if (getRecentAudit(1).length === 0) {
     const systemActor: Actor = { type: "user", id: "system", name: "system", role: "admin", scopes: ["*"] };
@@ -1641,7 +1638,7 @@ export async function createApp() {
   setInterval(() => {
     void reconcileSelfUpdates();
   }, 10_000);
-  startAutoUpdateScheduler();
+  startTaskScheduler();
   startUpdateQueueScheduler();
   startUpdateCheckScheduler();
   startBackupScheduler();
@@ -1841,6 +1838,8 @@ export async function createApp() {
       updates.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
       updateFailures.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
       const updatesFailed = updateFailures.length;
+      const canReadTasks = hasScope(actor.scopes, "tasks:read");
+      const dashboardTasks = canReadTasks ? listDashboardTasks(actor, 50) : [];
       return {
         totals: {
           hosts: hosts.length,
@@ -1858,7 +1857,8 @@ export async function createApp() {
         updatesCheckedAt: updates[0]?.checkedAt ?? [...checks.values()].sort((a, b) => b.checkedAt.localeCompare(a.checkedAt))[0]?.checkedAt ?? null,
         updatesFailed,
         updateFailures,
-        globalAutoUpdate: readGlobalAutoUpdate(),
+        scheduledTasks: dashboardTasks.slice(0, 5),
+        nextUpdateTask: dashboardTasks.find((task) => task.action === "update") ?? null,
         actor,
       };
     })
@@ -2036,7 +2036,10 @@ export async function createApp() {
       const detail = await getStackDetail(params.id);
       if (!detail) throw new ApiError(404, "stack_not_found", "Stack not found.");
       assertTarget(actor, detail.hostId, detail.id);
-      return redactStackDetail(actor, detail);
+      return {
+        ...redactStackDetail(actor, detail),
+        scheduledTasks: hasScope(actor.scopes, "tasks:read") ? listTasksForStack(actor, detail.id) : [],
+      };
     })
     .put("/api/stacks/:id/compose", async ({ request, params, body }) => {
       const actor = await actorForScope(request, "stacks:write");
@@ -2179,10 +2182,62 @@ export async function createApp() {
       if (!row) throw new ApiError(404, "stack_not_found", "Stack not found.");
       assertTarget(actor, row.hostId, row.id);
       try {
-        return startAutoUpdateOperation(row.id, actor, request, { trigger: "manual" });
+        return startAutoUpdateOperation(row.id, actor, request, {
+          config: manualUpdateRunConfig(),
+          trigger: "manual",
+        });
       } catch (error) {
-        throw new ApiError(422, "auto_update_unavailable", error instanceof Error ? error.message : "Auto-update is not configured.");
+        throw new ApiError(422, "auto_update_unavailable", error instanceof Error ? error.message : "The update could not start.");
       }
+    })
+    .get("/api/tasks", async ({ request }) => {
+      const actor = await actorForScope(request, "tasks:read");
+      return listTasks(actor);
+    })
+    .post("/api/tasks/preview", async ({ request, body }) => {
+      const actor = await actorForScope(request, "tasks:read");
+      return previewTask(body, actor);
+    }, {
+      body: t.Any(),
+    })
+    .get("/api/tasks/:id", async ({ request, params }) => {
+      const actor = await actorForScope(request, "tasks:read");
+      return getTaskDetail(params.id, actor);
+    })
+    .post("/api/tasks", async ({ request, body }) => {
+      const actor = await actorForScope(request, "tasks:write");
+      await initializeSelfInfo();
+      return createTask(body, actor, request);
+    }, {
+      body: t.Any(),
+    })
+    .patch("/api/tasks/:id", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "tasks:write");
+      await initializeSelfInfo();
+      return updateTask(params.id, body, actor, request);
+    }, {
+      body: t.Any(),
+    })
+    .post("/api/tasks/:id/enabled", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "tasks:write");
+      return setTaskEnabled(params.id, body.enabled, actor, request);
+    }, {
+      body: t.Object({ enabled: t.Boolean() }),
+    })
+    .delete("/api/tasks/:id", async ({ request, params }) => {
+      const actor = await actorForScope(request, "tasks:write");
+      return deleteTask(params.id, actor, request);
+    })
+    .post("/api/tasks/:id/run", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "tasks:write");
+      await initializeSelfInfo();
+      return runTaskNow(params.id, actor, request, body.confirm);
+    }, {
+      body: t.Object({ confirm: t.Optional(t.Boolean()) }),
+    })
+    .get("/api/tasks/:id/runs", async ({ request, params, query }) => {
+      const actor = await actorForScope(request, "tasks:read");
+      return listTaskRuns(params.id, actor, Number(query.limit ?? 20));
     })
     .post("/api/stacks/:id/validate", async ({ request, params, body }) => {
       await actorForScope(request, "stacks:read");
@@ -3002,16 +3057,6 @@ export async function createApp() {
         stacksDir: t.Optional(t.String()),
         allowedOrigins: t.Optional(t.Array(t.String())),
         trustProxy: t.Optional(t.Boolean()),
-        autoUpdate: t.Optional(t.Object({
-          enabled: t.Optional(t.Boolean()),
-          cron: t.Optional(t.String({ maxLength: 120 })),
-          timezone: t.Optional(t.String({ maxLength: 120 })),
-          services: t.Optional(t.Array(t.String({ maxLength: 200 }))),
-          excludeServices: t.Optional(t.Array(t.String({ maxLength: 200 }))),
-          healthCheck: t.Optional(t.Boolean()),
-          rollback: t.Optional(t.Boolean()),
-          healthGraceSeconds: t.Optional(t.Number({ minimum: 10, maximum: 600 })),
-        })),
         oidc: t.Optional(t.Object({
           enabled: t.Optional(t.Boolean()),
           name: t.Optional(t.String({ maxLength: 120 })),

@@ -7,7 +7,6 @@ import {
   Ban,
   Bell,
   Boxes,
-  CalendarClock,
   Check,
   Copy,
   DatabaseBackup,
@@ -94,12 +93,10 @@ import {
   useDeleteRegistry,
 } from "../lib/queries";
 import { formatBytes, formatDate, relativeTime, shortId, titleCase } from "../lib/format";
-import { GlobalAutoUpdateDialog } from "../components/GlobalAutoUpdateDialog";
 import { useToast } from "../components/Toast";
 import { Badge, Button, Dialog, EmptyState, IconButton, Input, PageHeader, Skeleton } from "../components/ui";
-import { scheduleLabel } from "../lib/autoUpdate";
 
-type SettingsTab = "general" | "appearance" | "updates" | "registries" | "authentication" | "mail" | "access" | "notifications" | "keys" | "mcp" | "audit" | "backup";
+type SettingsTab = "general" | "appearance" | "registries" | "authentication" | "mail" | "access" | "notifications" | "keys" | "mcp" | "audit" | "backup";
 type BadgeTone = "default" | "accent" | "success" | "warn" | "danger" | "info";
 
 type SettingsNavItem = { id: SettingsTab; label: string; icon: typeof Server; scope?: string };
@@ -136,7 +133,6 @@ const SETTINGS_GROUPS: { id: string; label: string; items: SettingsNavItem[] }[]
     id: "operations",
     label: "Operations",
     items: [
-      { id: "updates", label: "Updates", icon: CalendarClock, scope: "settings:read" },
       { id: "backup", label: "Backups", icon: Archive, scope: "backup:read" },
       { id: "audit", label: "Audit", icon: ScrollText, scope: "audit:read" },
     ],
@@ -194,6 +190,7 @@ const SCOPE_GROUPS: { label: string; scopes: readonly string[] }[] = [
     ],
   },
   { label: "Updates", scopes: ["updates:read", "updates:apply"] },
+  { label: "Tasks", scopes: ["tasks:read", "tasks:write"] },
   { label: "Access", scopes: ["users:read", "users:write", "keys:read", "keys:write", "grants:write"] },
   { label: "Audit", scopes: ["audit:read", "audit:export"] },
   { label: "Settings", scopes: ["settings:read", "settings:write", "secrets:reveal"] },
@@ -252,7 +249,7 @@ const MCP_TOOLS: { name: string; mode: "read" | "write"; scopes: string; descrip
   { name: "service_action", mode: "write", scopes: "mcp:write + stacks:deploy", description: "Start, stop, or restart one service." },
   { name: "stack_exec", mode: "write", scopes: "mcp:write + containers:exec", description: "Run a command in a local service container." },
   { name: "container_action", mode: "write", scopes: "mcp:write + containers:write", description: "Start, stop, restart, pause, unpause, or remove a managed Compose container on any host." },
-  { name: "apply_update", mode: "write", scopes: "mcp:write + updates:apply", description: "Run the configured health-gated auto-update for one stack." },
+  { name: "apply_update", mode: "write", scopes: "mcp:write + updates:apply", description: "Run a manual health-gated update with default options." },
   { name: "apply_all_updates", mode: "write", scopes: "mcp:write + updates:apply", description: "Update every visible stack with an available image update." },
 ];
 
@@ -349,7 +346,6 @@ export function SettingsPage() {
         <div className="settings-content">
           {tab === "general" ? <GeneralTab /> : null}
           {tab === "appearance" ? <AppearanceTab /> : null}
-          {tab === "updates" ? <UpdatesTab /> : null}
           {tab === "registries" ? <RegistriesTab /> : null}
           {tab === "authentication" ? <AuthenticationTab /> : null}
           {tab === "mail" ? <MailTab /> : null}
@@ -1553,61 +1549,6 @@ function RegistryDialog({
   );
 }
 
-
-function UpdatesTab() {
-  const me = useMe();
-  const settings = useSettings();
-  const [open, setOpen] = useState(false);
-  const canWrite = can(me.data?.actor.scopes, "settings:write");
-
-  if (settings.isLoading) return <PanelSkeleton rows={5} />;
-  if (settings.isError || !settings.data) {
-    return <ErrorPanel title="Update settings could not be loaded" error={settings.error} onRetry={() => settings.refetch()} retrying={settings.isFetching} />;
-  }
-
-  const config = settings.data.autoUpdate;
-  return (
-    <div style={{ display: "grid", gap: 16 }}>
-      <section className="panel">
-        <div className="panel-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <CalendarClock size={15} color="var(--accent)" />
-            <h3>Global auto-update</h3>
-            <Badge tone={config.enabled ? "success" : "default"}>{config.enabled ? "Fleet default on" : "Off"}</Badge>
-          </div>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => setOpen(true)}
-            disabled={!canWrite}
-            aria-disabled={!canWrite}
-            title={canWrite ? undefined : scopeReason("settings:write")}
-          >
-            <CalendarClock size={14} /> Configure
-          </Button>
-        </div>
-        <div className="panel-body" style={{ display: "grid", gap: 10 }}>
-          <p style={{ margin: 0, color: "var(--text-soft)", fontSize: 13 }}>
-            Default schedule: <strong>{scheduleLabel(config)}</strong>
-          </p>
-          <p className="help" style={{ margin: 0, maxWidth: "88ch" }}>
-            Stacks without a custom schedule inherit this default. Cetus only pulls services with a changed digest. Open
-            a stack's auto-update dialog to give it its own schedule, or uncheck services such as gluetun so they keep
-            their current image.
-          </p>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
-            <span className="chip">Health gate {config.healthCheck === false ? "off" : "on"}</span>
-            <span className="chip">Rollback {config.rollback === false ? "off" : "on"}</span>
-            <span className="chip mono">{config.cron}</span>
-            <span className="chip">{config.timezone}</span>
-          </div>
-        </div>
-      </section>
-
-      <GlobalAutoUpdateDialog open={open} config={config} onClose={() => setOpen(false)} />
-    </div>
-  );
-}
 
 function BackupTab() {
   const me = useMe();

@@ -134,5 +134,5 @@ CI runs typecheck, unit tests, the web build, and a container build without push
 - [Releases](releases.md) - version bump, CI, and publishing
 - [Worker mode](worker.md) - worker enrollment and protocol
 - [Fleet logs](logs.md) - log workspace and streaming limits
-- [Updates](updates.md) - update checks and auto-update
+- [Updates](updates.md) - image update checks, health gate, rollback
 - [Docs index](README.md) - documentation map

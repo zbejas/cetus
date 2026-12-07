@@ -55,7 +55,8 @@ One Bun server, one React SPA, file-owned Compose stacks, and every Docker host 
 
 - **File-first.** Every stack stays on disk under the stacks directory. Cetus edits bytes, preserves comments, and keeps snapshots. SQLite is an index, not the source of truth.
 - **One fleet.** The manager runs its own Docker host and accepts outbound workers. Enroll a remote host without opening an inbound port.
-- **Real Compose.** Edit compose and env files, deploy, update, delete to trash, run service and container actions, and read live logs on local and worker hosts. Fleet and per-stack update schedules support service exclusions.
+- **Real Compose.** Edit compose and env files, deploy, update, delete to trash, run service and container actions, and read live logs on local and worker hosts.
+- **Scheduled tasks.** Update images or start, stop, restart, and take stacks down on a once, interval, daily, weekly, monthly, or cron schedule. A task owns its targets, timezone, service filters, and update options, so a fleet-wide run can exclude stacks or individual services.
 - **Docker maintenance.** Prune unused images, volumes, networks, containers, and build cache on local and worker hosts, with scoped removal and audit.
 - **Scoped access.** Password and OIDC sign-in, roles, invites, API keys with host and stack targets, audit, and notifications.
 - **Backups.** A consistent SQLite copy, the master key, and the stack files in one archive. Schedule daily, download, and restore on the next start.
@@ -86,7 +87,8 @@ Workers dial out over one WebSocket. No inbound ports. Create a token on **Hosts
 - [Settings](docs/settings.md): bootstrap environment, users, OIDC, SMTP, notifications, palettes.
 - [Worker mode](docs/worker.md): enrollment, protocol, remote capabilities, limits.
 - [Fleet logs](docs/logs.md): log workspace, streaming path, retries, limits.
-- [Updates](docs/updates.md): registry checks, schedules, health gate, rollback.
+- [Tasks](docs/tasks.md): schedules, targets, run history, migration.
+- [Updates](docs/updates.md): registry checks, health gate, rollback, manual queue.
 - [Releases](docs/releases.md): versioning, CI, GHCR tags, manual rebuilds.
 - [Decisions](docs/decisions.md): locked product, architecture, security, and delivery decisions.
 - [Docs index](docs/README.md): the full knowledge base.
@@ -114,7 +116,7 @@ See [Development](docs/development.md) for the full command and test reference, 
 
 ## Status
 
-Cetus v1 is usable for a homelab fleet: file-first stacks, multi-host workers, scoped access, updates, backups, OpenAPI, and an MCP surface with the same permissions.
+Cetus v1 is usable for a homelab fleet: file-first stacks, multi-host workers, scoped access, image updates, scheduled tasks, backups, OpenAPI, and an MCP surface with the same permissions.
 
 Post-v1: passkeys and TOTP, remote PTY terminals, and a first-party CLI.
 

@@ -10,6 +10,7 @@ import { HostsPage } from "./pages/Hosts";
 import { HostDetailPage } from "./pages/HostDetail";
 import { EnrollWorkerPage } from "./pages/EnrollWorker";
 import { ActivityPage } from "./pages/Activity";
+import { TasksPage } from "./pages/Tasks";
 import { SettingsPage } from "./pages/Settings";
 
 const rootRoute = createRootRoute({
@@ -94,7 +95,16 @@ const hostRoute = createRoute({
 const activityRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/activity",
+  validateSearch: (search: Record<string, unknown>): { operation?: string } => ({
+    operation: typeof search.operation === "string" ? search.operation : undefined,
+  }),
   component: ActivityPage,
+});
+
+const tasksRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/tasks",
+  component: TasksPage,
 });
 
 const settingsRoute = createRoute({
@@ -115,6 +125,7 @@ const routeTree = rootRoute.addChildren([
     enrollWorkerRoute,
     hostRoute,
     activityRoute,
+    tasksRoute,
     settingsRoute,
   ]),
 ]);
