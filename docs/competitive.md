@@ -52,7 +52,7 @@ Legend: Yes, No, Partial. The Cetus column reflects the current working slice an
 | Scoped API keys with targets | No | Partial, metadata | No, user-level keys | Yes, resource, action, target |
 | MCP server | No | Not found in cloned tree | No | Yes |
 | Image update detection | No | Partial, Git and registry | Partial | Yes |
-| Auto-update schedule | No | Yes | No | Yes, fleet default plus per-stack overrides |
+| Scheduled tasks | No | Yes | No | Yes, update and lifecycle actions with per-task targets |
 | Health-gated rollback | No | Partial, deployment rollback | No | Yes |
 | Docker container inventory | Partial | Yes | Yes | Yes |
 | Standalone container management | No | Yes | Yes | Yes |
@@ -208,7 +208,7 @@ Dozzle is not a fleet manager. It is the reference for the live log surface: rea
 3. **Outbound workers with no inbound ports.** Simpler than Dockge agents and lighter than Portainer Edge plus BE licensing.
 4. **A focused stack cockpit.** Runtime first, editor one key away, one dock for logs, terminal, events, and stats.
 5. **One capability model for UI, REST, and MCP.** The same scopes and targets everywhere.
-6. **Health-gated auto-update with rollback.** A concrete operational win that neither Dockge nor Portainer CE offers.
+6. **Health-gated image updates with rollback.** A concrete operational win that neither Dockge nor Portainer CE offers.
 7. **Small install.** One container, SQLite, no Postgres, no Traefik requirement.
 
 ## Where Cetus must be careful

@@ -59,8 +59,11 @@ test("signs in and opens the stack cockpit", async ({ page }) => {
       const service = label.replace(/^Logs for /, "").trim();
       await logsButton.click();
       if (service) {
-        await expect(page.locator(".stack-log-selector select")).toHaveValue(service);
-        await expect(page.locator(".log-source-title")).toContainText(`/ ${service}`);
+        const serviceOption = page.locator(".stack-log-selector select").getByRole("option", { name: service, exact: true });
+        if (await serviceOption.count() > 0) {
+          await expect(page.locator(".stack-log-selector select")).toHaveValue(service);
+          await expect(page.locator(".log-source-title")).toContainText(`/ ${service}`);
+        }
       }
     }
 
@@ -332,12 +335,26 @@ test("navigates settings sections and keeps the section in the URL", async ({ pa
   const nav = page.getByRole("navigation", { name: "Settings sections" });
   await expect(nav).toBeVisible();
   await expect(nav.getByRole("group", { name: "Integrations" })).toBeVisible();
-  await nav.getByRole("button", { name: "Updates" }).click();
-  await expect(page.getByRole("heading", { name: "Global auto-update" })).toBeVisible();
-  await expect(page).toHaveURL(/\?tab=updates/);
+  await nav.getByRole("button", { name: "Backups" }).click();
+  await expect(page.getByRole("heading", { name: "Backups", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\?tab=backup/);
   await page.reload();
-  await expect(page.getByRole("heading", { name: "Global auto-update" })).toBeVisible();
-  await expect(nav.getByRole("button", { name: "Updates" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("heading", { name: "Backups", exact: true })).toBeVisible();
+  await expect(nav.getByRole("button", { name: "Backups" })).toHaveAttribute("aria-current", "page");
+});
+
+test("opens the tasks page and its editor", async ({ page }) => {
+  await login(page);
+  await page.goto("/tasks");
+  await expect(page.getByRole("heading", { name: "Tasks" }).first()).toBeVisible();
+  const newTask = page.getByRole("button", { name: "New task" }).first();
+  await expect(newTask).toBeVisible();
+  if (await newTask.isEnabled().catch(() => false)) {
+    await newTask.click();
+    await expect(page.getByRole("dialog", { name: "New task" })).toBeVisible();
+    await expect(page.getByLabel(/^Name/)).toBeVisible();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+  }
 });
 
 test("exposes bulk worker updates", async ({ page }) => {

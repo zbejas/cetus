@@ -3,6 +3,7 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  CalendarClock,
   Home,
   Layers,
   LogOut,
@@ -33,10 +34,11 @@ const navItems = [
   { label: "Logs", path: "/logs", icon: ScrollText },
   { label: "Hosts", path: "/hosts", icon: Server },
   { label: "Activity", path: "/activity", icon: Activity },
+  { label: "Tasks", path: "/tasks", icon: CalendarClock },
   { label: "Settings", path: "/settings", icon: Settings },
 ];
 
-const bottomNavItems = navItems.filter((item) => item.path !== "/settings");
+const bottomNavItems = navItems.filter((item) => item.path !== "/settings" && item.path !== "/logs");
 
 function useTheme() {
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -63,6 +65,7 @@ function pageLabel(pathname: string) {
   if (pathname === "/logs") return "Logs";
   if (pathname.startsWith("/hosts")) return "Hosts";
   if (pathname === "/activity") return "Activity";
+  if (pathname === "/tasks") return "Tasks";
   if (pathname.startsWith("/settings")) return "Settings";
   return "Cetus";
 }
@@ -161,10 +164,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <PageActionsHost className="topbar-page-actions" />
           <div className="topbar-actions">
-            <button className="search-trigger" onClick={() => setPaletteOpen(true)} aria-label="Search">
+            <button className="search-trigger" onClick={() => setPaletteOpen(true)} aria-label="Search or jump">
               <Search size={14} />
               <span>Search or jump</span>
-              <kbd className="kbd">⌘K</kbd>
+              <kbd className="kbd" aria-hidden="true">⌘K</kbd>
             </button>
             <IconButton label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"} onClick={toggle}>
               {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
@@ -172,7 +175,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div style={{ position: "relative" }}>
               <button
                 className="icon-btn"
-                aria-label="Open user menu"
+                aria-label={`${initials}. Open user menu`}
                 aria-expanded={userMenuOpen}
                 onClick={() => setUserMenuOpen((current) => !current)}
                 style={{ width: 34, borderRadius: 999, background: "var(--accent-soft)", color: "var(--accent)", borderColor: "var(--accent-line)", fontWeight: 650, fontSize: 11 }}

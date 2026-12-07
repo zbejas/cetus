@@ -2,7 +2,6 @@ import type {
   ApiKeyCreated,
   ApiKeySummary,
   AuditEntry,
-  AutoUpdateConfig,
   BackupSummary,
   BulkUpdateResult,
   DashboardData,
@@ -23,6 +22,7 @@ import type {
   UpdateQueueView,
   WorkerUpdateBulkResult,
 } from "@shared/types";
+import type { TaskDetail, TaskInput, TaskListResponse, TaskPreview, TaskRunView } from "@shared/tasks";
 import type { PaletteId } from "@shared/palettes";
 
 /** True when the actor holds a scope. A "*" grant covers every scope. */
@@ -153,7 +153,6 @@ export interface SettingsResponse {
   dbPath: string;
   trustProxy: boolean;
   allowedOrigins: string[];
-  autoUpdate: AutoUpdateConfig;
   oidc: OidcSettings;
   smtp: SmtpSettings;
   stacksDirLocked: boolean;
@@ -172,7 +171,6 @@ export interface SettingsPatch {
   stacksDir?: string;
   allowedOrigins?: string[];
   trustProxy?: boolean;
-  autoUpdate?: Partial<AutoUpdateConfig>;
   oidc?: OidcPatch;
   smtp?: SmtpPatch;
 }
@@ -286,8 +284,28 @@ export const api = {
     request<StackDetail>(`/api/stacks/${id}/compose`, { method: "PUT", body: JSON.stringify(body) }),
   saveStackMetadata: (id: string, metadata: StackMetadata) =>
     request<StackDetail>(`/api/stacks/${id}/metadata`, { method: "PUT", body: JSON.stringify({ metadata }) }),
-  runAutoUpdate: (id: string) =>
-    request<Operation>(`/api/stacks/${id}/auto-update/run`, { method: "POST", body: JSON.stringify({}) }),
+  tasks: () => request<TaskListResponse>("/api/tasks"),
+  task: (id: string) => request<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
+  createTask: (input: TaskInput) =>
+    request<TaskDetail>("/api/tasks", { method: "POST", body: JSON.stringify(input) }),
+  updateTask: (id: string, input: TaskInput) =>
+    request<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) }),
+  setTaskEnabled: (id: string, enabled: boolean) =>
+    request<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}/enabled`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runTask: (id: string, confirm = false) =>
+    request<TaskRunView>(`/api/tasks/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
+    }),
+  taskRuns: (id: string, limit = 20) =>
+    request<TaskRunView[]>(`/api/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`),
+  previewTask: (input: TaskInput) =>
+    request<TaskPreview>("/api/tasks/preview", { method: "POST", body: JSON.stringify(input) }),
   checkUpdates: (id: string) =>
     request<UpdateCheckResult>(`/api/stacks/${id}/updates/check`, { method: "POST", body: JSON.stringify({}) }),
   checkAllUpdates: () =>

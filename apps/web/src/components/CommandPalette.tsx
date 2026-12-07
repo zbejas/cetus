@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   ArrowRight,
+  CalendarClock,
   Command,
   FolderSync,
   Home,
@@ -28,6 +29,7 @@ const navigation = [
   { label: "Logs", path: "/logs", icon: ScrollText },
   { label: "Hosts", path: "/hosts", icon: Server },
   { label: "Activity", path: "/activity", icon: Activity },
+  { label: "Tasks", path: "/tasks", icon: CalendarClock },
   { label: "Settings", path: "/settings", icon: Settings },
 ];
 

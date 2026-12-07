@@ -18,6 +18,61 @@ sqlite.exec(`
 `);
 sqlite.exec(CREATE_SQL);
 
+function migrateTaskTargetSnapshot() {
+  const columns = sqlite.query("PRAGMA table_info(task_target)").all() as Array<{ name: string }>;
+  if (columns.length === 0) return;
+  const foreignKeys = sqlite.query("PRAGMA foreign_key_list(task_target)").all() as Array<{
+    table: string;
+    from: string;
+    on_delete: string;
+  }>;
+  const stackFk = foreignKeys.find((row) => row.table === "stack" && row.from === "stack_id");
+  const hasStackName = columns.some((column) => column.name === "stack_name");
+  if (hasStackName && stackFk?.on_delete === "SET NULL") return;
+
+  const stackName = hasStackName
+    ? "COALESCE(NULLIF(tt.stack_name, ''), (SELECT name FROM stack s WHERE s.id = tt.stack_id), tt.stack_id, '')"
+    : "COALESCE((SELECT name FROM stack s WHERE s.id = tt.stack_id), tt.stack_id, '')";
+  sqlite.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    sqlite.exec("BEGIN;");
+    sqlite.exec(`
+      DROP TABLE IF EXISTS task_target_new;
+      CREATE TABLE task_target_new (
+        id TEXT PRIMARY KEY NOT NULL,
+        task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+        stack_id TEXT REFERENCES stack(id) ON DELETE SET NULL,
+        stack_name TEXT NOT NULL DEFAULT '',
+        services TEXT NOT NULL DEFAULT '[]',
+        exclude_services TEXT NOT NULL DEFAULT '[]',
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO task_target_new (id, task_id, stack_id, stack_name, services, exclude_services, position)
+      SELECT tt.id, tt.task_id,
+        CASE WHEN EXISTS (SELECT 1 FROM stack s WHERE s.id = tt.stack_id) THEN tt.stack_id ELSE NULL END,
+        ${stackName}, tt.services, tt.exclude_services, tt.position
+      FROM task_target tt
+      WHERE EXISTS (SELECT 1 FROM task t WHERE t.id = tt.task_id);
+      DROP TABLE task_target;
+      ALTER TABLE task_target_new RENAME TO task_target;
+      CREATE INDEX IF NOT EXISTS task_target_task_idx ON task_target(task_id);
+      CREATE INDEX IF NOT EXISTS task_target_stack_idx ON task_target(stack_id);
+    `);
+    sqlite.exec("COMMIT;");
+  } catch (error) {
+    sqlite.exec("ROLLBACK;");
+    throw error;
+  } finally {
+    sqlite.exec("PRAGMA foreign_keys = ON;");
+  }
+  const violations = sqlite.query("PRAGMA foreign_key_check(task_target)").all();
+  if (violations.length > 0) {
+    throw new Error(`task_target migration left foreign key violations: ${JSON.stringify(violations)}`);
+  }
+}
+
+migrateTaskTargetSnapshot();
+
 export function runDatabaseMaintenance() {
   sqlite.exec("PRAGMA analysis_limit = 400; PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
 }

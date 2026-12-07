@@ -25,9 +25,10 @@ These are the only values that must be set outside the database:
 | `CETUS_BACKUP_TIMEZONE` | server timezone | Timezone for the backup cron |
 | `CETUS_BACKUP_KEEP` | `11` | Complete backups to retain |
 | `CETUS_UPDATE_CHECK_ENABLED` | `true` | Set `false` to disable registry update sweeps |
-| `CETUS_AUTO_UPDATE_CONCURRENCY` | `2` | Maximum auto-update operations running at once, clamped to 1-8 |
+| `CETUS_TASK_CONCURRENCY` | `2` | Maximum concurrent update targets in task runs, clamped to 1-8 |
+| `CETUS_SELF_PROJECT` | none | Compose project name that identifies the manager stack for lifecycle exclusion when Docker self-inspection is unavailable. Production fails closed until detection or this value is set |
 | `CETUS_UPDATE_QUEUE_CONCURRENCY` | `1` | Maximum manual update queue entries running at once, clamped to 1-8 |
-| `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` | `360` | Pause scheduled auto-updates after a registry pull rate limit, clamped to 5-1440 |
+| `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` | `360` | Pause task update targets and queued manual updates after a registry pull rate limit, clamped to 5-1440 |
 | `CETUS_AUDIT_RETENTION_DAYS` | `90` | Audit rows older than this are pruned daily |
 | `CETUS_NOTIFICATION_RETENTION_DAYS` | `30` | Notification delivery rows older than this are pruned daily |
 
@@ -41,7 +42,8 @@ These are the only values that must be set outside the database:
 | Stacks directory | `settings.stacksDir` | Local Compose scan root |
 | Allowed origins | `settings.allowedOrigins` | Extra CORS and auth origins |
 | Trust proxy | `settings.trustProxy` | Honors forwarding headers for audit IPs |
-| Global auto-update | `settings.autoUpdate` | Fleet update schedule inherited by stacks without an override |
+
+Schedules are not settings. A legacy `settings.autoUpdate` row may remain after the one-time Tasks migration, but it is not read. See [Tasks](tasks.md) for schedules and migration.
 
 ## Users and access
 
@@ -68,11 +70,11 @@ The API enforces the same rules:
 
 Cetus refuses to remove the last admin or let an admin remove their own account. Admins cannot change their own role from the Access tab; another admin must do it. Resetting another user's password signs out their active sessions.
 
-## Updates
+## Image updates
 
-The Updates tab owns the fleet auto-update default. It stores `enabled`, `cron`, `timezone`, `healthCheck`, `rollback`, and `healthGraceSeconds` under `settings.autoUpdate` in SQLite. The default is disabled, `0 4 * * *`, and the server timezone.
+Cetus checks image digests and runs update operations from Tasks. A task owns its schedule, target stacks, timezone, health gate, rollback, update-label handling, and service exclusions. Settings has no update schedule. See [Tasks](tasks.md) for the task model and [Updates](updates.md) for the registry and execution path.
 
-A stack with its own `autoUpdate` metadata ignores the fleet default. A stack without one inherits it. Open a stack's auto-update dialog to switch between the fleet schedule and a custom schedule, or to uncheck services such as `gluetun` so they keep their current image. The dashboard exposes the same default through the Schedule button next to Update all. See [Updates](updates.md) for inheritance, service selection, and rollback.
+Registry credentials are the update-related settings that remain in this page. They are under the Registries tab.
 
 ## Registry credentials
 
@@ -175,14 +177,6 @@ When Docker is detected, the stacks directory is locked to its boot value. This 
   "stacksDir": "/opt/stacks",
   "allowedOrigins": ["https://cetus.example.com"],
   "trustProxy": true,
-  "autoUpdate": {
-    "enabled": true,
-    "cron": "0 4 * * *",
-    "timezone": "Europe/Ljubljana",
-    "healthCheck": true,
-    "rollback": true,
-    "healthGraceSeconds": 90
-  },
   "oidc": {
     "enabled": true,
     "name": "Sign in with Pocket ID",
@@ -205,7 +199,7 @@ When Docker is detected, the stacks directory is locked to its boot value. This 
 }
 ```
 
-The response includes `changed`, `reindexRequired`, and the normalized settings object. A stacks-directory change does not delete existing rows until a folder scan reindexes them.
+The response includes `changed`, `reindexRequired`, and the normalized settings object. A stacks-directory change does not delete existing rows until a folder scan reindexes them. Task schedules are managed through `/api/tasks`, not `PUT /api/settings`.
 
 ## Restart boundaries
 
@@ -220,6 +214,7 @@ The response includes `changed`, `reindexRequired`, and the normalized settings 
 ## Related docs
 
 - [Architecture](architecture.md) - request flow, auth, and data ownership
+- [Tasks](tasks.md) - schedules, targets, run history, migration
 - [API and MCP](api.md) - REST conventions, OpenAPI, and scopes
 - [Backups](backups.md) - backup contents and restore
 - [Development](development.md) - local setup and test gates

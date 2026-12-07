@@ -6,10 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { config } from "../config.ts";
-import { readAutoUpdateState, refreshAutoUpdateNext } from "./autoUpdateState.ts";
 import { clearUpdateCheck, listUpdateChecks, readUpdateCheck } from "./updateCheckState.ts";
-import { resolveAutoUpdate, validateAutoUpdateConfig } from "./autoUpdateConfig.ts";
-import { readGlobalAutoUpdate } from "./globalAutoUpdate.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
 
 export { isCetusWorkerStackName } from "./cetusWorker.ts";
@@ -77,8 +74,8 @@ export function readMetadata(row: StackRow): StackMetadata {
   return parseJson<StackMetadata>(row.metadata, {});
 }
 
-export function validateStackMetadata(metadata: StackMetadata) {
-  if (metadata.autoUpdate) validateAutoUpdateConfig(metadata.autoUpdate);
+export function validateStackMetadata(_metadata: StackMetadata) {
+  // Metadata is free-form except for the fields validated by the writer.
 }
 
 export function findComposeFile(dir: string): string | null {
@@ -196,7 +193,7 @@ function containerState(state: string): ServiceState["state"] {
     : "unknown";
 }
 
-async function getServicesForStack(
+export async function getServicesForStack(
   row: StackRow,
   containers?: DockerContainer[],
   includeStats = false,
@@ -333,9 +330,7 @@ export async function getStackDetail(id: string): Promise<StackDetail | null> {
   if (!row) return null;
   const host = getHostRow(row.hostId);
   if (!host) return null;
-  const autoUpdateState = readAutoUpdateState(row.id);
   const updateCheck = readUpdateCheck(row.id);
-  const globalAutoUpdate = readGlobalAutoUpdate();
 
   if (host.kind === "worker") {
     const remote = getRemoteStack(row.hostId, row.name);
@@ -343,7 +338,6 @@ export async function getStackDetail(id: string): Promise<StackDetail | null> {
     const summary = buildStackSummary(row, host, remote.services);
     summary.updateAvailable = updateCheck?.available ?? false;
     const metadata = remote.metadata ?? readMetadata(row);
-    const resolved = resolveAutoUpdate(metadata, globalAutoUpdate);
     return {
       ...summary,
       status: remote.status ?? summary.status,
@@ -356,17 +350,12 @@ export async function getStackDetail(id: string): Promise<StackDetail | null> {
       snapshots: [],
       profiles: remote.profiles ?? [],
       host: hostRowToSummary(host),
-      autoUpdateState,
       updateCheck,
-      globalAutoUpdate,
-      effectiveAutoUpdate: resolved.config,
-      autoUpdateSource: resolved.source,
     };
   }
 
   const services = await getServicesForStack(row, undefined, true);
   const metadata = readMetadata(row);
-  const resolved = resolveAutoUpdate(metadata, globalAutoUpdate);
   const composePath = path.join(row.dir, row.composeFile);
   const envPath = path.join(row.dir, ".env");
   const compose = fs.existsSync(composePath) ? fs.readFileSync(composePath, "utf8") : "";
@@ -384,11 +373,7 @@ export async function getStackDetail(id: string): Promise<StackDetail | null> {
     snapshots: listSnapshots(row.id, row.dir),
     profiles: serviceProfiles(parseCompose(compose)),
     host: hostRowToSummary(host),
-    autoUpdateState,
     updateCheck,
-    globalAutoUpdate,
-    effectiveAutoUpdate: resolved.config,
-    autoUpdateSource: resolved.source,
   };
 }
 
@@ -485,7 +470,6 @@ export async function saveStackFiles(
   }).where(eq(schema.stack.id, id)).run();
 
   serviceCache.delete(id);
-  refreshAutoUpdateNext(id, resolveAutoUpdate(metadata, readGlobalAutoUpdate()).config);
   return (await getStackDetail(id))!;
 }
 
@@ -528,8 +512,6 @@ async function saveRemoteStackFiles(
   }
 
   serviceCache.delete(row.id);
-  const metadata = input.metadata ?? readMetadata(row);
-  refreshAutoUpdateNext(row.id, resolveAutoUpdate(metadata, readGlobalAutoUpdate()).config);
   const detail = await getStackDetail(row.id);
   if (!detail) throw new ApiError(404, "stack_not_found", "Stack not found.");
   return detail;

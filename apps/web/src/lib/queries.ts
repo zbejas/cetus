@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type UserUpdateInput } from "./api";
 import type { RegistryCredentialInput, StackMetadata } from "@shared/types";
+import type { TaskInput } from "@shared/tasks";
 
 export const queryKeys = {
   me: ["me"] as const,
@@ -19,6 +20,9 @@ export const queryKeys = {
   invites: ["invites"] as const,
   invite: (token: string) => ["invite", token] as const,
   settings: ["settings"] as const,
+  tasks: ["tasks"] as const,
+  task: (id: string) => ["task", id] as const,
+  taskRuns: (id: string) => ["task-runs", id] as const,
   registries: ["registries"] as const,
   backups: ["backups"] as const,
   authConfig: ["auth-config"] as const,
@@ -189,6 +193,85 @@ export function useInvite(token: string) {
 
 export function useSettings(enabled = true) {
   return useQuery({ queryKey: queryKeys.settings, queryFn: api.settings, enabled });
+}
+
+function invalidateTaskSurfaces(client: ReturnType<typeof useQueryClient>, taskId?: string) {
+  client.invalidateQueries({ queryKey: queryKeys.tasks });
+  if (taskId) {
+    client.invalidateQueries({ queryKey: queryKeys.task(taskId) });
+    client.invalidateQueries({ queryKey: queryKeys.taskRuns(taskId) });
+  }
+  client.invalidateQueries({ queryKey: queryKeys.dashboard });
+  client.invalidateQueries({ queryKey: ["stacks"] });
+  client.invalidateQueries({ queryKey: ["stack"] });
+  client.invalidateQueries({ queryKey: queryKeys.operations });
+  client.invalidateQueries({ queryKey: ["audit"] });
+}
+
+export function useTasks() {
+  return useQuery({
+    queryKey: queryKeys.tasks,
+    queryFn: api.tasks,
+    refetchInterval: 10_000,
+  });
+}
+
+export function useTask(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.task(id),
+    queryFn: () => api.task(id),
+    enabled: enabled && Boolean(id),
+    staleTime: 5_000,
+  });
+}
+
+export function useTaskRuns(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.taskRuns(id),
+    queryFn: () => api.taskRuns(id, 20),
+    enabled: enabled && Boolean(id),
+    refetchInterval: (query) => query.state.data?.some((run) => run.status === "running") ? 3_000 : false,
+  });
+}
+
+export function useCreateTask() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: TaskInput) => api.createTask(input),
+    onSuccess: (task) => invalidateTaskSurfaces(client, task.id),
+  });
+}
+
+export function useUpdateTask() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: TaskInput }) => api.updateTask(id, input),
+    onSuccess: (task) => invalidateTaskSurfaces(client, task.id),
+  });
+}
+
+export function useSetTaskEnabled() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => api.setTaskEnabled(id, enabled),
+    onSuccess: (task) => invalidateTaskSurfaces(client, task.id),
+  });
+}
+
+export function useDeleteTask() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteTask(id),
+    onSuccess: (_result, id) => invalidateTaskSurfaces(client, id),
+  });
+}
+
+export function useRunTask() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, confirm = false }: { id: string; confirm?: boolean }) => api.runTask(id, confirm),
+    onSuccess: (run) => invalidateTaskSurfaces(client, run.taskId ?? undefined),
+  });
 }
 
 export function useBackups() {

@@ -1,25 +1,26 @@
-import { useEffect, useRef } from "react";
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
+import { forwardRef, useEffect, useRef } from "react";
+import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, RefObject } from "react";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, LoaderCircle, X } from "lucide-react";
 import { cn } from "../lib/format";
 
 type ButtonVariant = "default" | "primary" | "ghost" | "danger";
 type ButtonSize = "sm" | "md" | "lg";
 
-export function Button({
+export const Button = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  loading?: boolean;
+}>(function Button({
   variant = "default",
   size = "md",
   loading = false,
   className,
   children,
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: ButtonVariant;
-  size?: ButtonSize;
-  loading?: boolean;
-}) {
+}, ref) {
   return (
     <button
+      ref={ref}
       className={cn(
         "btn",
         variant === "primary" && "btn-primary",
@@ -36,7 +37,7 @@ export function Button({
       {children}
     </button>
   );
-}
+});
 
 export function IconButton({
   label,
@@ -51,8 +52,43 @@ export function IconButton({
   );
 }
 
-export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={cn("input", className)} {...props} />;
+export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(
+  function Input({ className, ...props }, ref) {
+    return <input ref={ref} className={cn("input", className)} {...props} />;
+  },
+);
+
+export function Switch({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+  tone,
+  title,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  label: string;
+  disabled?: boolean;
+  tone?: "warn";
+  title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className="settings-switch"
+      data-on={checked}
+      data-tone={tone}
+      disabled={disabled}
+      title={title}
+      onClick={() => onChange(!checked)}
+    >
+      <span />
+    </button>
+  );
 }
 
 export function Badge({
@@ -193,22 +229,37 @@ export function PageHeader({
 export function Dialog({
   open,
   onClose,
+  onRequestClose,
   title,
   children,
   footer,
   wide = false,
   className,
+  returnFocusRef,
 }: {
   open: boolean;
   onClose: () => void;
+  onRequestClose?: () => void;
   title: string;
   children: ReactNode;
   footer?: ReactNode;
   wide?: boolean;
   className?: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const invokerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const titleId = `dialog-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+  const requestClose = onRequestClose ?? onClose;
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      invokerRef.current = returnFocusRef?.current
+        ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    }
+    wasOpenRef.current = open;
+  }, [open, returnFocusRef]);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -220,6 +271,16 @@ export function Dialog({
     }
   }, [open]);
 
+  useEffect(() => {
+    const invoker = returnFocusRef?.current ?? invokerRef.current;
+    if (!open || !invoker?.isConnected) return;
+    return () => {
+      window.requestAnimationFrame(() => {
+        if (invoker.isConnected) invoker.focus();
+      });
+    };
+  }, [open, returnFocusRef]);
+
   return (
     <dialog
       ref={ref}
@@ -227,16 +288,16 @@ export function Dialog({
       aria-labelledby={titleId}
       onClose={onClose}
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        requestClose();
       }}
     >
       <div className="dialog-header">
-        <h3 id={titleId}>{title}</h3>
-        <IconButton label="Close dialog" onClick={onClose}>
+        <h3 id={titleId} title={title}>{title}</h3>
+        <IconButton label="Close dialog" onClick={requestClose}>
           <X size={16} />
         </IconButton>
       </div>

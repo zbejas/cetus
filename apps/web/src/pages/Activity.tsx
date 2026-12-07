@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import {
   Activity as ActivityIcon,
   CircleCheck,
@@ -55,6 +55,8 @@ export function ActivityPage() {
   const operationsQuery = useOperations();
   const auditQuery = useAudit();
   const toast = useToast();
+  const searchStr = useRouterState({ select: (state) => state.location.searchStr });
+  const initialOperation = useMemo(() => new URLSearchParams(searchStr).get("operation"), [searchStr]);
 
   const [search, setSearch] = useState("");
   const [actorType, setActorType] = useState<ActorFilter>("all");
@@ -64,12 +66,18 @@ export function ActivityPage() {
   const [operationPageSize, setOperationPageSize] = useState(10);
   const [auditPage, setAuditPage] = useState(1);
   const [auditPageSize, setAuditPageSize] = useState(10);
-  const [selectedOperationId, setSelectedOperationId] = useState<string | null>(null);
+  const [selectedOperationId, setSelectedOperationId] = useState<string | null>(initialOperation);
   const [refreshing, setRefreshing] = useState(false);
   const operationsPanelRef = useRef<HTMLElement | null>(null);
   const auditPanelRef = useRef<HTMLElement | null>(null);
   const operationOutputRef = useRef<HTMLPreElement | null>(null);
   const operationOutputPinned = useRef(true);
+
+  useEffect(() => {
+    if (!initialOperation) return;
+    setSelectedOperationId(initialOperation);
+    scrollPanelIntoView(operationsPanelRef.current);
+  }, [initialOperation]);
 
   const operationQuery = useOperation(selectedOperationId);
 

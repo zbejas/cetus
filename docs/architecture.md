@@ -2,7 +2,7 @@
 
 ## Overview
 
-Cetus is a compose-native fleet control plane. One Bun process is the manager: it serves the React SPA, the scoped REST API, MCP, and the worker WebSocket. Workers dial out to the manager and run Docker commands on their own hosts. Compose files stay on disk under the stacks directory. SQLite stores the index, operations, audit entries, users, settings, API keys, notifications, and sealed secrets.
+Cetus is a compose-native fleet control plane. One Bun process is the manager: it serves the React SPA, the scoped REST API, MCP, and the worker WebSocket. Workers dial out to the manager and run Docker commands on their own hosts. Compose files stay on disk under the stacks directory. SQLite stores the index, operations, audit entries, users, settings, API keys, notifications, task schedules, task runs, and sealed secrets.
 
 Run one manager per SQLite database. The schedulers and worker registry are in-process, so a second manager against the same database would duplicate background work.
 
@@ -32,15 +32,22 @@ Run one manager per SQLite database. The schedulers and worker registry are in-p
 | `apps/server/src/lib/apiDocs.ts` | OpenAPI explorer shell and client asset |
 | `apps/server/src/lib/backups.ts` | Backup creation, retention, download, delete, and restore staging |
 | `apps/server/src/lib/restore.ts` | Pending restore applied before SQLite opens |
-| `apps/server/src/lib/scheduler.ts` | Auto-update tick and six-hour registry sweep |
+| `apps/server/src/lib/tasks.ts` | Task CRUD, preview, manual run, run history, dashboard and stack task lists |
+| `apps/server/src/lib/taskConfig.ts` | Task input validation, timezone checks, update-option bounds, Cetus lifecycle rejection |
+| `apps/server/src/lib/taskTargets.ts` | Live all-stack and selected target resolution, availability reasons, warnings |
+| `apps/server/src/lib/taskSchedule.ts` | Next-run computation for once, interval, and cron schedules |
+| `apps/server/src/lib/taskScheduler.ts` | 15-second due-task tick, boot catch-up, missed-run records, next-run refresh |
+| `apps/server/src/lib/taskRunner.ts` | Run and target rows, operation dispatch, concurrency, status aggregation, recovery |
+| `apps/server/src/lib/taskMigration.ts` | Legacy schedule conversion, migration marker, stored report |
+| `apps/server/src/lib/scheduler.ts` | Update-check sweep, backup tick, and retention job including task runs |
 | `apps/server/src/lib/updateCheck.ts` | Registry digest checks and update state |
-| `apps/server/src/lib/autoUpdateRunner.ts` | Health-gated auto-update and rollback |
+| `apps/server/src/lib/autoUpdateRunner.ts` | Health-gated update execution and rollback |
 | `apps/server/src/lib/notifications.ts` | Email, ntfy, and webhook delivery and delivery log |
 | `apps/server/src/lib/mailer.ts` | SMTP transport and test messages |
-| `apps/server/src/lib/autoUpdateState.ts` | Auto-update schedule state and next-run refresh |
+| `apps/server/src/lib/autoUpdateState.ts` | Registry pull rate-limit cooldown |
 | `apps/server/src/lib/updateCheckState.ts` | Update-check cache and per-stack results |
 | `apps/server/src/lib/composeConfig.ts` | Compose parsing and normalization helpers |
-| `apps/server/src/lib/cron.ts` | Cron expression matching with timezone support |
+| `apps/server/src/lib/cron.ts` | Five-field cron matching with timezone support |
 | `apps/server/src/lib/invites.ts` | Invite creation, hashing, lookup, revocation |
 | `apps/server/src/lib/preferences.ts` | Per-user palette preference |
 | `apps/server/src/lib/logSources.ts` | Flattened container log source list |
@@ -49,11 +56,12 @@ Run one manager per SQLite database. The schedulers and worker registry are in-p
 | `apps/server/src/worker.ts` | Worker entrypoint, outbound WebSocket, snapshot loop, command executor |
 | `packages/shared/src/index.ts` | Shared barrel exports |
 | `packages/shared/src/types.ts` | Shared API and domain types |
+| `packages/shared/src/tasks.ts` | Task actions, schedules, targets, runs, migration report, update options |
 | `packages/shared/src/scopes.ts` | Scope list, role mapping, scope helpers |
 | `packages/shared/src/palettes.ts` | Palette ids and the Glacier default |
 | `apps/web/src/main.tsx` | SPA entry and providers |
 | `apps/web/src/router.tsx` | SPA route tree |
-| `apps/web/src/pages/` | Route pages for dashboard, stacks, hosts, logs, activity, and settings |
+| `apps/web/src/pages/` | Route pages for dashboard, stacks, hosts, logs, tasks, activity, and settings |
 | `apps/web/src/lib/api.ts` | Typed API client and request helpers |
 | `apps/web/src/lib/queries.ts` | TanStack Query definitions |
 | `apps/web/src/components/AppShell.tsx` | Session gate, navigation, command palette host |
@@ -88,7 +96,7 @@ The manager is the only public HTTP surface. A worker opens one outbound WebSock
 1. `apps/server/src/index.ts` reads `CETUS_MODE`. `worker` imports `worker.ts`; every other value applies a pending restore, then starts the manager.
 2. `config.ts` reads bootstrap environment variables, then overlays stored `settings.*` rows, and creates or reads the master key and auth secret.
 3. `db/index.ts` opens SQLite, enables WAL, foreign keys, and a busy timeout, then applies `CREATE_SQL`.
-4. `createApp()` seeds the first admin when the user table is empty and the bootstrap credentials are set, syncs the stacks directory, and starts the auto-update, update-check, and backup schedulers.
+4. `createApp()` seeds the first admin when the user table is empty and the bootstrap credentials are set, syncs the stacks directory, migrates legacy schedules into tasks, and starts the task, update-check, update-queue, backup, and retention schedulers.
 5. Elysia binds the routes and begins listening on `CETUS_PORT`.
 
 ### Request flow
@@ -100,6 +108,7 @@ The manager is the only public HTTP surface. A worker opens one outbound WebSock
 | Invite flow | `/api/invites/:token`, `/api/invites/:token/accept`; public |
 | Signed-in session | `/api/me`, `/api/preferences` |
 | Fleet API | `/api/dashboard`, `/api/hosts*`, `/api/stacks*`, `/api/operations*`, `/api/audit*` |
+| Tasks | `/api/tasks*`; task CRUD, preview, manual run, enable, and run history |
 | Logs | `/api/logs/sources`, `/api/containers/:id/logs*`, `/api/stacks/:id/logs*` |
 | Access and settings | `/api/keys*`, `/api/users*`, `/api/invites*`, `/api/settings*`, `/api/notifications*`, `/api/backups*` |
 | API reference | `/api/openapi.json`, `/api/docs`; public |
@@ -116,6 +125,7 @@ Most API requests resolve an actor from a session cookie or an API key, check th
 | Stack files under `CETUS_STACKS_DIR` | Compose YAML, optional `.env`, optional `cetus.json`, `.cetus/snapshots/` |
 | SQLite `host`, `stack`, `snapshot` | Index and metadata for hosts and stacks |
 | SQLite `operation`, `audit_log` | Operation output and audit history |
+| SQLite `task`, `task_target`, `task_run`, `task_run_target` | Task definitions, saved targets, run status, and operation links |
 | SQLite `user`, `session`, `account`, `verification` | better-auth identity and sessions |
 | SQLite `api_key` | Hashed API key secrets, scopes, host and stack targets, expiry, revocation |
 | SQLite `setting`, `user_preference` | Runtime settings and per-user palette |
@@ -136,6 +146,7 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 - Indexes cover the query shapes that grow with fleet size: stack host and status counts, operation stack/status and start time, audit stack and time, notification delivery time, session expiry, and verification identifiers.
 - `listStacks` reads one `docker ps -a` snapshot and reuses it for every stack. It skips `docker stats`. Stack detail reads container stats only for the stack being viewed.
 - Update-check rows are read with a primary-key range on the `setting` table instead of scanning every setting.
+- Due tasks use `task_enabled_next_idx` on `task(enabled, next_run_at)`. Run history reads by task and start time, and target rows are indexed by run and operation id.
 - The operations list is compact by default in the browser: it omits retained output, and the Activity dialog fetches the full output for the selected operation.
 - The Activity page paginates the latest 60 operations and 100 audit events in the browser. Page changes do not issue new API requests.
 
@@ -143,26 +154,26 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 
 - Browser sessions use better-auth cookies. Public email sign-up is disabled; admins create users or one-time invites.
 - API keys use `cetus_<prefix>.<secret>`. Cetus stores a SHA-256 hash of the secret and the prefix, compares the secret in constant time, and shows the full key once.
-- Roles map to scopes: `viewer` is read-only, `operator` adds stack writes, deploys, container actions, exec, image writes, update applies, and container terminal, and `admin` has every scope.
+- Roles map to scopes: `viewer` is read-only and includes `tasks:read`, `operator` adds stack writes, deploys, container actions, exec, image writes, update applies, `tasks:write`, and container terminal, and `admin` has every scope.
 - An API key can carry a narrower scope list plus host and stack targets. Target checks apply to both list results and actions.
 - OIDC client secrets, SMTP passwords, and notification tokens are sealed with AES-256-GCM using the instance master key. The API never returns sealed values.
 
 ### Workers
 
-The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. The manager answers with `enrolled`, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, update checks, auto-updates, and log requests.
+The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. The manager answers with `enrolled`, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, update checks, updates, and log requests. Task runs use the existing compose and update messages; there is no task-specific worker message.
 
 Enrollment tokens expire after 15 minutes and are single use. Reconnects use the secret in `data-worker/worker.json`. The protocol and remote capability limits are owned by [Worker mode](worker.md).
 
 ### Background work
 
 - The update-check sweep runs 15 seconds after boot and then every six hours. It skips stacks checked in the last hour and stacks currently updating.
-- The auto-update scheduler ticks every 15 seconds, resolves the fleet default from `settings.autoUpdate` against each stack's override, evaluates the cron expression in its configured timezone, and queues due stacks. At most `CETUS_AUTO_UPDATE_CONCURRENCY` operations run at once. Scheduled runs skip stacks with no pending digest update and pull only changed services.
-- A registry rate-limit failure pauses scheduled starts for `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default six hours).
+- The task scheduler ticks every 15 seconds, starts due tasks, catches up missed one-time tasks and records missed recurring ticks at boot, and computes next runs in each task timezone. Update targets run concurrently up to `CETUS_TASK_CONCURRENCY` (default 2); lifecycle targets run sequentially. See [Tasks](tasks.md).
+- A registry rate-limit failure pauses task update targets and queued manual updates for `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default six hours).
 - Manual fleet updates use the persistent `update_queue` table. The manager starts one entry at a time by default, advances when the operation finishes, and keeps the queue across restarts.
-- Cetus worker stacks are hidden from fleet lists, update sweeps, and bulk updates, but the scheduler can send a detached `worker.self-update` when the worker supports it and its version is older than the manager.
-- Auto-updates run the health gate and roll back to the previous compose file and image ids on failure. See [Updates](updates.md).
+- Cetus worker stacks are hidden from fleet lists, update sweeps, and bulk updates. Update tasks can still target a Cetus stack through the manager or worker self-update helper; lifecycle tasks exclude every Cetus stack.
+- Update execution runs the health gate and rolls back to the previous compose file and image ids on failure. See [Updates](updates.md).
 - The backup scheduler ticks every minute, runs a daily backup at `CETUS_BACKUP_CRON`, and prunes older archives to `CETUS_BACKUP_KEEP`. See [Backups](backups.md).
-- The retention job runs daily and deletes audit rows older than `CETUS_AUDIT_RETENTION_DAYS` and notification deliveries older than `CETUS_NOTIFICATION_RETENTION_DAYS`.
+- The retention job runs daily and deletes audit rows older than `CETUS_AUDIT_RETENTION_DAYS`, notification deliveries older than `CETUS_NOTIFICATION_RETENTION_DAYS`, task runs older than 30 days, and all but the newest 200 runs per task.
 
 ### Frontend routes
 
@@ -177,8 +188,11 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 | `/hosts` | Host list |
 | `/hosts/enroll` | Worker enrollment |
 | `/hosts/:hostId` | Host detail and inventory |
+| `/tasks` | Task list, editor, run history, migration report |
 | `/activity` | Operations and audit |
-| `/settings` | Instance, appearance, updates, access, authentication, mail, notifications, API keys |
+| `/settings` | Instance, appearance, registry credentials, access, authentication, mail, notifications, API keys, audit, backup |
+
+`GET /api/dashboard` returns the next enabled tasks in `scheduledTasks` and the next enabled update task in `nextUpdateTask`. `GET /api/stacks/:id` returns the tasks that resolve to that stack in `scheduledTasks`. Both embedded lists are empty unless the actor has `tasks:read`; they use the same task visibility and key restriction rules as `/api/tasks`. See [API and MCP](api.md#tasks).
 
 ## Gotchas & invariants
 
@@ -194,7 +208,12 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 - The OpenAPI document is generated from Elysia route schemas. Response schemas are optional and currently missing on most routes; add one when a response contract must be public.
 - A staged restore is applied before config and SQLite open. The manager does not listen until the replacement finishes. See [Backups](backups.md).
 - The server serves `dist/web`. Without a web build, `/` returns `503` while the API stays available.
-- The schedulers and worker registry are in-process. Do not run multiple managers against one database.
+- Tasks is the only schedule model for stack actions and image updates. Legacy `settings.autoUpdate` and `cetus.json` `autoUpdate` values are ignored after the one-time migration. Do not add a second scheduler or per-stack schedule path for stacks.
+- All-stack tasks resolve at run time, so new stacks join without editing the task. All-stack update tasks include the Cetus manager stack; lifecycle tasks exclude Cetus stacks. See [Tasks](tasks.md).
+- A completed once task cannot be re-enabled with its past time. Set a new future time first or the API returns `task_once_at_required`.
+- Deleting a task cascades to its runs and target rows. Operation rows remain under Activity.
+- An offline worker target is skipped at run time with a reason instead of failing the whole task run.
+- The task scheduler, other schedulers, and worker registry are in-process. Do not run multiple managers against one database.
 - `data/`, `data-worker/`, `dist/`, logs, and worker credentials are runtime state and must not be committed.
 
 ## Related docs
@@ -204,7 +223,8 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 - [Settings and configuration](settings.md) - bootstrap environment, settings keys, auth, mail, notifications
 - [Worker mode](worker.md) - enrollment, protocol, remote capabilities
 - [Fleet logs](logs.md) - log workspace and streaming path
-- [Updates](updates.md) - registry checks, schedules, health gate, rollback
+- [Tasks](tasks.md) - unified schedules, targets, catch-up, concurrency, run history
+- [Updates](updates.md) - registry checks, update execution, health gate, rollback
 - [Releases](releases.md) - versioning and image publishing
 - [Development](development.md) - local workflow and test gates
 - [Decision log](decisions.md) - locked architecture and security decisions
