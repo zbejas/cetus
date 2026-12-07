@@ -32,9 +32,6 @@ mock.module("../db/index.ts", () => ({
   sqlite,
   runDatabaseMaintenance: () => {},
 }));
-mock.module("./security.ts", () => ({
-  recordAudit: () => {},
-}));
 
 const { createTask, listDashboardTasks, listTasks, setTaskEnabled, updateTask } = await import("./tasks.ts");
 
