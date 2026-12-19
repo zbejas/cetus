@@ -24,3 +24,8 @@ services:
       interval: 20s
       timeout: 4s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

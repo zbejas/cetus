@@ -12,6 +12,7 @@ import type {
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { readAutoUpdateCooldown } from "./autoUpdateState.ts";
+import { registryForImage } from "./rateLimit.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
 import { getHostRow } from "./hosts.ts";
 import { onOperationFinished } from "./operationEvents.ts";
@@ -26,7 +27,7 @@ import { getServicesForStack, getStackRow, invalidateStackCache } from "./stacks
 import { isoOrNull, savedTargetsFromRows, taskUpdateOptionsFromRow } from "./taskConfig.ts";
 import { resolveTaskTargetsDetailed } from "./taskTargets.ts";
 import { computeTaskNextRun, type TaskScheduleSource } from "./taskSchedule.ts";
-import { markUpdateApplied, pendingUpdateServices } from "./updateCheckState.ts";
+import { markUpdateApplied, pendingUpdateServices, readUpdateCheck } from "./updateCheckState.ts";
 
 type TaskRow = typeof schema.task.$inferSelect;
 type TaskRunRow = typeof schema.taskRun.$inferSelect;
@@ -286,7 +287,9 @@ async function processTarget(
   let config: UpdateRunConfig | null = null;
   let appliedServices: string[] | undefined = services.length > 0 ? services : undefined;
   if (task.action === "update") {
-    const cooldown = readAutoUpdateCooldown();
+    const registries = (readUpdateCheck(stack.id)?.services ?? [])
+      .map((service) => registryForImage(service.image));
+    const cooldown = readAutoUpdateCooldown({ hostId: stack.hostId, registries });
     if (cooldown) {
       skipTarget(targetRow.id, `Updates are paused until ${cooldown} after a registry rate limit.`);
       return;

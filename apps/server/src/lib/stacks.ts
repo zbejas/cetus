@@ -8,8 +8,11 @@ import * as schema from "../db/schema.ts";
 import { config } from "../config.ts";
 import { clearUpdateCheck, listUpdateChecks, readUpdateCheck } from "./updateCheckState.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import { listSnapshotFiles, pruneStackSnapshots } from "./snapshots.ts";
+import { safeStackName } from "./stackNames.ts";
 
 export { isCetusWorkerStackName } from "./cetusWorker.ts";
+export { safeStackName } from "./stackNames.ts";
 import type {
   DockerContainer,
   ServiceState,
@@ -57,8 +60,9 @@ export function hashText(text: string) {
   return crypto.createHash("sha256").update(text).digest("hex");
 }
 
-export function safeStackName(name: string) {
-  return /^[a-z0-9][a-z0-9_-]{0,62}$/.test(name);
+function clearStackScopedSettings(stackId: string) {
+  clearUpdateCheck(stackId);
+  db.delete(schema.setting).where(eq(schema.setting.key, `autoupdate.next:${stackId}`)).run();
 }
 
 export function parseJson<T>(value: string | null | undefined, fallback: T): T {
@@ -377,6 +381,21 @@ export async function getStackDetail(id: string): Promise<StackDetail | null> {
   };
 }
 
+export function pruneStackSnapshotHistory(row: StackRow): number {
+  const removed = pruneStackSnapshots(row.dir, config.snapshotKeep);
+  const kept = new Set(listSnapshotFiles(row.dir).map((snapshot) => snapshot.file));
+  const rows = db.select({ id: schema.snapshot.id, file: schema.snapshot.file })
+    .from(schema.snapshot)
+    .where(eq(schema.snapshot.stackId, row.id))
+    .all();
+  for (const snapshot of rows) {
+    if (!kept.has(snapshot.file)) {
+      db.delete(schema.snapshot).where(eq(schema.snapshot.id, snapshot.id)).run();
+    }
+  }
+  return removed.length;
+}
+
 export function snapshotCurrent(row: StackRow, reason: string, author: string) {
   const composePath = path.join(row.dir, row.composeFile);
   if (!fs.existsSync(composePath)) return null;
@@ -397,6 +416,7 @@ export function snapshotCurrent(row: StackRow, reason: string, author: string) {
     reason,
     createdAt: new Date(),
   }).run();
+  pruneStackSnapshotHistory(row);
   return file;
 }
 
@@ -531,7 +551,7 @@ export async function restoreSnapshot(id: string, file: string, actorName: strin
 
 export async function createStack(name: string, compose: string, actorName: string): Promise<StackDetail> {
   if (!safeStackName(name)) {
-    throw new ApiError(422, "invalid_stack_name", "Stack name can only contain lowercase letters, numbers, dashes, and underscores.");
+    throw new ApiError(422, "invalid_stack_name", "Stack name must start with a letter or number and can only contain letters, numbers, dots, dashes, and underscores.");
   }
   const validation = validateComposeText(compose);
   if (!validation.ok) {
@@ -590,7 +610,7 @@ export async function deleteStack(id: string, actorName: string) {
   moveToTrash(row.dir, target);
   db.delete(schema.stack).where(eq(schema.stack.id, id)).run();
   serviceCache.delete(id);
-  clearUpdateCheck(id);
+  clearStackScopedSettings(id);
   return target;
 }
 
@@ -615,18 +635,35 @@ export function syncRemoteStacks(hostId: string, remoteStacks: RemoteStackSnapsh
       tags: JSON.stringify(metadata.tags ?? remote.tags ?? []),
       icon: metadata.icon ?? null,
       metadata: JSON.stringify(metadata),
-      updatedAt: new Date(),
     };
     const current = existingByName.get(remote.name);
     if (current) {
-      db.update(schema.stack).set(values).where(eq(schema.stack.id, current.id)).run();
+      const changed = current.dir !== values.dir
+        || current.composeFile !== values.composeFile
+        || current.projectName !== values.projectName
+        || current.status !== values.status
+        || current.displayName !== values.displayName
+        || current.description !== values.description
+        || current.tags !== values.tags
+        || current.icon !== values.icon
+        || current.metadata !== values.metadata;
+      if (changed) {
+        db.update(schema.stack)
+          .set({ ...values, updatedAt: new Date() })
+          .where(eq(schema.stack.id, current.id))
+          .run();
+      }
     } else {
-      db.insert(schema.stack).values({ id: crypto.randomUUID(), ...values }).run();
+      db.insert(schema.stack).values({ id: crypto.randomUUID(), ...values, updatedAt: new Date() }).run();
     }
   }
 
   for (const row of existing) {
-    if (!seen.has(row.name)) db.delete(schema.stack).where(eq(schema.stack.id, row.id)).run();
+    if (!seen.has(row.name)) {
+      db.delete(schema.stack).where(eq(schema.stack.id, row.id)).run();
+      serviceCache.delete(row.id);
+      clearStackScopedSettings(row.id);
+    }
   }
   return seen.size;
 }
@@ -670,6 +707,7 @@ export async function syncStacks(): Promise<number> {
     if (!seen.has(row.name)) {
       db.delete(schema.stack).where(eq(schema.stack.id, row.id)).run();
       serviceCache.delete(row.id);
+      clearStackScopedSettings(row.id);
     }
   }
 

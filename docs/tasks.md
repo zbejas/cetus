@@ -119,7 +119,7 @@ due task or manual run
   -> aggregate run status, recompute next run, update task last status
 ```
 
-- An update target checks the registry cooldown first. During a cooldown it is skipped with the cooldown expiry in the error.
+- An update target checks the cooldown for its host and image registries first. During a cooldown it is skipped with the cooldown expiry in the error; targets on other hosts or registries continue.
 - With `onlyWhenUpdateAvailable` enabled, a target with no changed services is skipped. When changed services exist, the target narrows to those services.
 - Update labels are honored only on scheduled runs. A manual task run ignores the label opt-out, matching the deliberate manual update paths.
 - Update operations time out after 60 minutes. Lifecycle operations time out after 15 minutes. A timeout marks the target `interrupted`.
@@ -135,7 +135,7 @@ due task or manual run
 - Lifecycle targets run one at a time inside a run. A stack with another running operation is skipped instead of overlapping.
 - Each target stack gets one operation per run. The manager rechecks stack existence, worker status, Cetus lifecycle status, service rules, and running operations before starting it.
 - The daily retention job deletes task runs older than 30 days. It also keeps only the newest 200 runs per task.
-- Deleting a run cascades to its target rows. Operation rows and output are owned by the operation table and are not deleted by task retention.
+- Deleting a run cascades to its target rows. Operation rows and output are owned by the operation table and are not deleted by task retention; the daily retention job prunes finished operations after `CETUS_OPERATION_RETENTION_DAYS` (default 30) and deletes their log files.
 
 ### Scopes and API
 
@@ -194,7 +194,7 @@ All-stack lifecycle tasks omit Cetus stacks and add a warning. Selected lifecycl
 - A save that does not change the schedule or enable state preserves an existing `nextRunAt`. Renaming a task does not move a due cron run; schedule edits and re-enables recompute it.
 - A worker that is offline at preview or run time becomes a skipped target. The task run continues with the remaining targets instead of failing as a whole.
 - A stack row removed by a full sync no longer deletes the saved target. The target keeps its stack name snapshot, is reported as missing in preview and history, and is skipped at run time. Re-add the stack or choose a replacement when editing.
-- Update tasks still respect `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` and the task concurrency limit. See [Updates](updates.md) for the execution path.
+- Update tasks still respect the per-host, per-registry pull cooldown (`CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES`, default 2) and the task concurrency limit. See [Updates](updates.md) for the execution path.
 - Task create and patch take a full task document. A patch does not merge individual fields.
 - There are no task MCP tools in v1, and tasks cannot run shell commands or chain actions.
 

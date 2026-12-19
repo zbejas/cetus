@@ -82,7 +82,7 @@ The Backup tab shows the archive list, size, status, and actions to download, re
 - The backup row for the archive that was restored is marked complete on the next start when its directory and manifest exist. A crash during backup marks the row failed.
 - The scheduler does not catch up missed runs. A manager that is offline at the cron time waits for the next matching minute.
 - The stacks directory must not contain the data directory. A backup refuses that layout to avoid copying its own output recursively.
-- Backups grow with stack snapshots. Watch disk space on small hosts and lower `CETUS_BACKUP_KEEP` if needed.
+- Backups include each local stack's `.cetus/snapshots` directory. The daily retention job and snapshot creation prune snapshots to `CETUS_SNAPSHOT_KEEP` (default 20), and workers prune their own snapshots on the same setting. Lower `CETUS_SNAPSHOT_KEEP` or `CETUS_BACKUP_KEEP` on small hosts.
 - Do not restore across incompatible schema versions without a manager image that can open the old database. The release notes own upgrade compatibility.
 
 ## Related docs

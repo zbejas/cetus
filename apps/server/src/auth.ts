@@ -89,6 +89,9 @@ export const auth = betterAuth({
     database: {
       generateId: () => crypto.randomUUID(),
     },
+    ipAddress: {
+      ipAddressHeaders: ["x-cetus-client-ip"],
+    },
   },
 });
 

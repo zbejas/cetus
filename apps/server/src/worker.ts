@@ -2,9 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import type { HostInventory, HostSummary, ServiceState, StackMetadata, StackStatus } from "@shared/types.ts";
+import type {
+  DockerContainer,
+  DockerInfo,
+  HostInventory,
+  HostSummary,
+  ServiceState,
+  StackMetadata,
+  StackStatus,
+} from "@shared/types.ts";
 import {
-  composePs,
   docker,
   getDiskUsage,
   getDockerInfo,
@@ -14,6 +21,7 @@ import {
   listImages,
   listNetworks,
   listVolumes,
+  parsePublishedPorts,
   refreshStats,
   startStatsSampler,
 } from "./lib/docker.ts";
@@ -29,6 +37,8 @@ import {
   startSelfUpdateHelper,
 } from "./lib/selfUpdate.ts";
 import { maintenanceArgs, parseMaintenanceInput } from "./lib/maintenance.ts";
+import { pruneStackSnapshots } from "./lib/snapshots.ts";
+import { safeStackName } from "./lib/stackNames.ts";
 
 const managerUrl = process.env.CETUS_MANAGER_URL ?? "ws://127.0.0.1:3000/api/ws/worker";
 const enrollToken = process.env.CETUS_ENROLL_TOKEN;
@@ -51,6 +61,8 @@ const selfUpdateFile = path.join(dataDir, "self-update.json");
 let latestRegistryAuth: { auths?: Record<string, unknown> } = { auths: {} };
 await refreshStats();
 startStatsSampler();
+pruneWorkerSnapshots();
+setInterval(pruneWorkerSnapshots, 6 * 60 * 60 * 1_000).unref?.();
 
 interface PendingSelfUpdate {
   operationId: string;
@@ -102,27 +114,31 @@ function computeStatus(services: ServiceState[]): StackStatus {
   return "created";
 }
 
-function portsFromPs(ps: Record<string, any> | undefined): ServiceState["ports"] {
-  const publishers = ps?.Publishers;
-  if (!Array.isArray(publishers)) return [];
-  const seen = new Set<string>();
-  return publishers
-    .filter((publisher: any) => Number(publisher.PublishedPort) > 0)
-    .filter((publisher: any) => {
-      const key = `${publisher.PublishedPort}:${publisher.TargetPort}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .map((publisher: any) => ({
-      published: String(publisher.PublishedPort),
-      target: String(publisher.TargetPort),
-      protocol: publisher.Protocol ?? "tcp",
-      url: `http://localhost:${publisher.PublishedPort}`,
-    }));
+function stateFromContainer(container: DockerContainer | undefined): ServiceState["state"] {
+  if (!container) return "created";
+  const state = container.state.toLowerCase();
+  if (["running", "exited", "created", "paused", "restarting", "dead"].includes(state)) {
+    return state as ServiceState["state"];
+  }
+  return "unknown";
 }
 
-async function scanStacks() {
+function healthFromStatus(status: string): ServiceState["health"] {
+  const lower = status.toLowerCase();
+  if (lower.includes("(unhealthy)")) return "unhealthy";
+  if (lower.includes("(healthy)")) return "healthy";
+  if (lower.includes("(health: starting)") || lower.includes("(starting)")) return "starting";
+  return "none";
+}
+
+async function scanStacks(containers: DockerContainer[]) {
+  const stats = await getStats();
+  const byProjectService = new Map<string, DockerContainer>();
+  for (const container of containers) {
+    if (!container.project || !container.service) continue;
+    const key = `${container.project}\0${container.service}`;
+    if (!byProjectService.has(key)) byProjectService.set(key, container);
+  }
   const stacks = [];
   for (const entry of fs.readdirSync(stacksDir, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
@@ -136,28 +152,23 @@ async function scanStacks() {
       ? JSON.parse(fs.readFileSync(path.join(dir, "cetus.json"), "utf8"))
       : {};
     const projectName = metadata.projectName ?? entry.name;
-    const psRows = await composePs(dir, projectName);
-    const byService = new Map<string, Record<string, any>>();
-    for (const ps of psRows) byService.set(String(ps.Service ?? ""), ps);
-    const stats = await getStats();
     const services: ServiceState[] = Object.entries(parsed.services ?? {}).map(([name, definition]: [string, any]) => {
-      const ps = byService.get(name);
-      const containerName = String(ps?.Names ?? "");
+      const container = byProjectService.get(`${projectName}\0${name}`);
+      const containerName = container?.names ?? "";
       const stat = stats.get(containerName);
-      const health = String(ps?.Health ?? "").toLowerCase();
       return {
         name,
-        image: String(definition?.image ?? ps?.Image ?? "unknown"),
-        state: (String(ps?.State ?? "created").toLowerCase() as ServiceState["state"]) ?? "unknown",
-        health: health === "healthy" || health === "unhealthy" || health === "starting" ? health : "none",
-        status: String(ps?.Status ?? "Not created"),
-        ports: portsFromPs(ps),
-        containerId: ps?.ID ? String(ps.ID) : null,
+        image: String(definition?.image ?? container?.image ?? "unknown"),
+        state: stateFromContainer(container),
+        health: container ? healthFromStatus(container.status) : "none",
+        status: container ? container.status : "Not created",
+        ports: parsePublishedPorts(container?.ports),
+        containerId: container?.id || null,
         containerName: containerName || null,
         cpu: stat?.cpu ?? null,
         memoryUsed: stat?.memoryUsed ?? null,
         memoryLimit: stat?.memoryLimit ?? null,
-        uptime: ps?.RunningFor ? String(ps.RunningFor) : null,
+        uptime: container?.runningFor || null,
         oneShot: oneShot(name, definition ?? {}),
       };
     });
@@ -180,10 +191,12 @@ async function scanStacks() {
   return stacks;
 }
 
-async function buildInventory(stacks: Awaited<ReturnType<typeof scanStacks>>): Promise<HostInventory> {
-  const [info, containers, images, volumes, networks, df, disk, stats] = await Promise.all([
-    getDockerInfo(),
-    listContainers(),
+async function buildInventory(
+  stacks: Awaited<ReturnType<typeof scanStacks>>,
+  info: DockerInfo | null,
+  containers: DockerContainer[],
+): Promise<HostInventory> {
+  const [images, volumes, networks, df, disk, stats] = await Promise.all([
     listImages(),
     listVolumes(),
     listNetworks(),
@@ -230,18 +243,37 @@ let enrolled = false;
 let hostId: string | null = null;
 let secret: string | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+const snapshotCache = new Map<string, { composeHash: string; envHash: string }>();
+const reconnectDelayMs = 5_000;
 
 function send(payload: Record<string, unknown>) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(payload));
+    return true;
+  }
+  return false;
 }
 
 async function sendSnapshot() {
   if (!enrolled) return;
   try {
-    const info = await getDockerInfo();
-    const stacks = await scanStacks();
-    const inventory = await buildInventory(stacks);
-    send({
+    const [info, containers] = await Promise.all([getDockerInfo(), listContainers(true)]);
+    const stacks = await scanStacks(containers);
+    const inventory = await buildInventory(stacks, info, containers);
+    const payloadStacks = stacks.map((stack) => {
+      const composeHash = hashText(stack.compose);
+      const envHash = hashText(stack.env);
+      const cached = snapshotCache.get(stack.name);
+      const changed = !cached || cached.composeHash !== composeHash || cached.envHash !== envHash;
+      const { compose, env, ...rest } = stack;
+      return {
+        ...rest,
+        composeHash,
+        envHash,
+        ...(changed ? { compose, env } : {}),
+      };
+    });
+    const sent = send({
       type: "snapshot",
       name: workerName,
       info: {
@@ -254,9 +286,21 @@ async function sendSnapshot() {
         selfUpdateSupported: Boolean(selfInfo),
         localAddress: config.localAddress,
       },
-      stacks,
+      stacks: payloadStacks,
       inventory,
     });
+    if (sent) {
+      const names = new Set(payloadStacks.map((stack) => stack.name));
+      for (const name of snapshotCache.keys()) {
+        if (!names.has(name)) snapshotCache.delete(name);
+      }
+      for (const stack of payloadStacks) {
+        snapshotCache.set(stack.name, {
+          composeHash: stack.composeHash,
+          envHash: stack.envHash,
+        });
+      }
+    }
   } catch (error) {
     console.error("[cetus-worker] snapshot failed", error);
   }
@@ -296,6 +340,29 @@ function snapshotStackFiles(stackName: string) {
   );
 }
 
+function snapshotKeepLimit() {
+  const value = Number(process.env.CETUS_SNAPSHOT_KEEP ?? 20) || 20;
+  return Math.max(1, Math.min(200, Math.floor(value)));
+}
+
+function pruneWorkerSnapshots() {
+  let removed = 0;
+  try {
+    const keep = snapshotKeepLimit();
+    for (const entry of fs.readdirSync(stacksDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      try {
+        removed += pruneStackSnapshots(path.join(stacksDir, entry.name), keep).length;
+      } catch (error) {
+        console.error(`[cetus-worker] snapshot pruning failed for ${entry.name}`, error);
+      }
+    }
+  } catch (error) {
+    console.error("[cetus-worker] snapshot pruning failed", error);
+  }
+  if (removed > 0) console.log(`[cetus-worker] pruned ${removed} old snapshot files`);
+}
+
 function moveStackToTrash(stackName: string) {
   const source = path.join(stacksDir, stackName);
   const target = path.join(trashDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${stackName}`);
@@ -315,7 +382,7 @@ async function handleCommand(message: any) {
   const projectName = String(message.projectName ?? message.stackName);
   const appendLog = (text: string) => send({ type: "operation.output", operationId, text });
   try {
-    if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(stackName)) {
+    if (!safeStackName(stackName)) {
       throw new Error("Stack name is not valid.");
     }
     const args = Array.isArray(message.args) ? message.args.map(String) : [];
@@ -436,7 +503,7 @@ function handleComposeWrite(message: any) {
   const requestId = String(message.requestId);
   try {
     const stackName = String(message.stackName ?? "");
-    if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(stackName)) {
+    if (!safeStackName(stackName)) {
       throw new Error("Stack name is not valid.");
     }
     const dir = path.join(stacksDir, stackName);
@@ -527,7 +594,11 @@ function refreshRegistryAuth() {
 function handleMetadataWrite(message: any) {
   const requestId = String(message.requestId);
   try {
-    const dir = path.join(stacksDir, String(message.stackName));
+    const stackName = String(message.stackName ?? "");
+    if (!safeStackName(stackName)) {
+      throw new Error("Stack name is not valid.");
+    }
+    const dir = path.join(stacksDir, stackName);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "cetus.json"), `${JSON.stringify(message.metadata ?? {}, null, 2)}\n`);
     send({ type: "metadata.written", requestId });
@@ -548,6 +619,7 @@ async function handleUpdateCheck(message: any) {
     const results = [];
     for (const entry of message.stacks ?? []) {
       const name = String(entry.name);
+      if (!safeStackName(name)) throw new Error("Stack name is not valid.");
       const result = await checkComposeUpdates({
         dir: path.join(stacksDir, name),
         projectName: String(entry.projectName ?? name),
@@ -569,9 +641,10 @@ async function handleAutoUpdateCommand(message: any) {
   const operationId = String(message.operationId);
   const stackName = String(message.stackName);
   const projectName = String(message.projectName ?? stackName);
-  const dir = path.join(stacksDir, stackName);
   refreshRegistryAuth();
   try {
+    if (!safeStackName(stackName)) throw new Error("Stack name is not valid.");
+    const dir = path.join(stacksDir, stackName);
     const result = await runAutoUpdate(
       {
         dir,
@@ -589,6 +662,8 @@ async function handleAutoUpdateCommand(message: any) {
       deployed: result.status === "success",
       autoUpdateStatus: result.status,
       rateLimited: result.rateLimited === true,
+      rateLimitedRegistries: result.rateLimitedRegistries,
+      retryAfterSeconds: result.retryAfterSeconds ?? null,
     });
     await sendSnapshot();
   } catch (error) {
@@ -679,6 +754,11 @@ function handleWorkerSelfUpdate(message: any) {
     send({ type: "operation.finished", operationId, status: "failed", exitCode: 1, autoUpdateStatus: "failed" });
     return;
   }
+  if (!safeStackName(stackName)) {
+    send({ type: "operation.output", operationId, text: "[cetus] Stack name is not valid.\n" });
+    send({ type: "operation.finished", operationId, status: "failed", exitCode: 1, autoUpdateStatus: "failed" });
+    return;
+  }
   const existing = readPendingSelfUpdate();
   if (existing) {
     send({ type: "operation.output", operationId, text: "[cetus] Another worker self-update is already in progress.\n" });
@@ -755,8 +835,10 @@ async function handleLogsRequest(message: any) {
       send({ type: "logs.response", requestId: message.requestId, text: `${result.stdout}${result.stderr}` });
       return;
     }
-    const dir = path.join(stacksDir, String(message.stackName));
-    const result = await docker(["compose", "-p", String(message.projectName ?? message.stackName), "logs", "--no-color", "--tail", tail, ...timestampArgs], {
+    const stackName = String(message.stackName ?? "");
+    if (!safeStackName(stackName)) throw new Error("Stack name is not valid.");
+    const dir = path.join(stacksDir, stackName);
+    const result = await docker(["compose", "-p", String(message.projectName ?? stackName), "logs", "--no-color", "--tail", tail, ...timestampArgs], {
       cwd: dir,
       timeoutMs: 15_000,
     });
@@ -829,7 +911,7 @@ function handleStackLogStart(message: any) {
   const requestId = String(message.requestId);
   if (!requestId || logStreams.has(requestId)) return;
   const stackName = String(message.stackName ?? "");
-  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(stackName)) {
+  if (!safeStackName(stackName)) {
     send({ type: "stack.logs.error", requestId, error: "Stack name is not valid." });
     return;
   }
@@ -866,10 +948,12 @@ function connect() {
     secret = stored.secret;
   }
 
+  console.log(`[cetus-worker] connecting to ${managerUrl}`);
   const ws = new WebSocket(managerUrl);
   socket = ws;
 
   ws.addEventListener("open", () => {
+    snapshotCache.clear();
     console.log(`[cetus-worker] connected to ${managerUrl}`);
     send({
       type: "hello",
@@ -961,12 +1045,14 @@ function connect() {
     }
   });
 
-  ws.addEventListener("close", () => {
+  ws.addEventListener("close", (event) => {
     enrolled = false;
+    snapshotCache.clear();
     stopAllLogStreams();
-    console.log("[cetus-worker] disconnected; reconnecting in 5s");
+    const reason = event.reason ? ` reason=${event.reason}` : "";
+    console.log(`[cetus-worker] disconnected code=${event.code}${reason}; reconnecting in ${reconnectDelayMs / 1_000}s`);
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connect, 5_000);
+    reconnectTimer = setTimeout(connect, reconnectDelayMs);
   });
 
   ws.addEventListener("error", (error) => {

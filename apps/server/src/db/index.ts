@@ -74,7 +74,7 @@ function migrateTaskTargetSnapshot() {
 migrateTaskTargetSnapshot();
 
 export function runDatabaseMaintenance() {
-  sqlite.exec("PRAGMA analysis_limit = 400; PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+  sqlite.exec("PRAGMA analysis_limit = 400; PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
 }
 
 runDatabaseMaintenance();
