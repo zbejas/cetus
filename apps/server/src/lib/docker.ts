@@ -276,7 +276,7 @@ export async function refreshStats(): Promise<void> {
   return statsRefresh;
 }
 
-export function startStatsSampler(intervalMs = 5_000) {
+export function startStatsSampler(intervalMs = 30_000) {
   if (statsTimer) return;
   void refreshStats();
   statsTimer = setInterval(() => {
@@ -286,9 +286,34 @@ export function startStatsSampler(intervalMs = 5_000) {
 }
 
 export async function getStats(): Promise<StatsMap> {
-  if (statsCache && Date.now() - statsCache.at < 15_000) return statsCache.map;
+  if (statsCache && Date.now() - statsCache.at < 45_000) return statsCache.map;
   void refreshStats();
   return statsCache?.map ?? new Map();
+}
+
+export function parsePublishedPorts(ports: string | null | undefined): {
+  published: string;
+  target: string;
+  protocol: string;
+  url?: string;
+}[] {
+  const result: { published: string; target: string; protocol: string; url?: string }[] = [];
+  const seen = new Set<string>();
+  for (const token of String(ports ?? "").split(",")) {
+    const trimmed = token.trim();
+    const match = trimmed.match(/(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::)?:?(\d+)->(\d+)\/(tcp|udp)/);
+    if (!match) continue;
+    const key = `${match[1]}:${match[2]}/${match[3]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      published: match[1],
+      target: match[2],
+      protocol: match[3],
+      url: `http://localhost:${match[1]}`,
+    });
+  }
+  return result;
 }
 
 export function parseBytes(value: string | undefined): number {

@@ -16,7 +16,7 @@ Cetus detects image updates and runs the update path. A registry digest sweep co
 | `apps/server/src/lib/selfUpdate.ts` | Backup-tag, health-gated helper script, and detached helper launch |
 | `apps/server/src/lib/updateCheckState.ts` | SQLite cache, previous-result merge, manager orchestration, applied-update bookkeeping |
 | `apps/server/src/lib/autoUpdateRunner.ts` | Pull, `compose up`, health gate, compose and image rollback |
-| `apps/server/src/lib/autoUpdateState.ts` | Registry pull rate-limit cooldown in the `setting` table |
+| `apps/server/src/lib/autoUpdateState.ts` | Per-host, per-registry pull rate-limit cooldown in the `setting` table |
 | `apps/server/src/lib/scheduler.ts` | Six-hour registry sweep, backup tick, and retention job |
 | `apps/server/src/lib/updateQueue.ts` | Persistent manual update queue, ordering, start, finish, and pruning |
 | `apps/server/src/lib/operationEvents.ts` | Operation-finished events used to advance the update queue and task targets |
@@ -50,7 +50,7 @@ compose services -> running container image -> local RepoDigests
 - Remote lookups are cached in-process for 10 minutes per image, so several stacks sharing an image produce one registry call.
 - Authenticated lookups use the Docker config from Settings > Registries. The manager points `DOCKER_CONFIG` at `<data>/docker`, merges a visible host `~/.docker/config.json` (or `CETUS_HOST_DOCKER_CONFIG`) under the Cetus credentials, and each worker does the same under its data directory. A credential change clears the remote cache and pushes a fresh Cetus config to connected workers.
 - A service pinned as `repo@sha256:...` is always current. A service with a `build:` key skips registry comparison because there is no registry tag to compare.
-- Results are stored as JSON under `updatecheck:<stackId>` in the `setting` table. On a registry error the previous digests are merged back, so a transient failure does not erase the last known state.
+- Results are stored as JSON under `updatecheck:<stackId>` in the `setting` table. On a registry error the previous digests are merged back for display, but that service does not report an available update until a later check succeeds. The failed check is listed in the dashboard failure summary.
 - A successful stack update marks every checked service as applied, so the Dashboard and stack header stop listing it before the next registry sweep. After any stack operation, check entries for services that no longer exist in the compose file are dropped.
 - The manager sweeps stacks 15 seconds after start and every six hours. A stack with a cached check newer than one hour is skipped so restarts do not hammer registries. A failed stack check does not abort the sweep.
 - Cetus worker stacks are hidden from the fleet list, dashboard, registry sweep, and bulk update. Their direct stack URL still works.
@@ -63,7 +63,7 @@ compose services -> running container image -> local RepoDigests
 - `respectUpdateLabels` applies to scheduled runs. A manual task run ignores the label opt-out, matching the deliberate manual update paths.
 - `excludeServices` on the task and on a selected target keep services such as a database or VPN sidecar on their current image.
 - Task update targets run concurrently up to `CETUS_TASK_CONCURRENCY` (default 2, range 1-8). Lifecycle actions in the same task run one at a time.
-- A registry rate-limit failure sets the cooldown. Task update targets skip while the cooldown is active, and the manual update queue reports `pausedUntil` and does not start entries.
+- A failed registry pull that matches a structured rate-limit error records a cooldown for that host and registry only. The update runner retries short delays inside the operation up to three pull attempts with jittered backoff and honours `retry-after` (microseconds through hours). The cooldown lasts the longer of `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default 2, clamped to 1-1440) and the parsed `retry-after`. Task update targets skip while their host and registry are paused; unaffected targets continue. The manual update queue reports `pausedUntil` and leaves paused entries queued while it starts unaffected entries.
 
 ### Manual update queue
 
@@ -79,10 +79,10 @@ compose services -> running container image -> local RepoDigests
 
 - An update task without a service include list selects every Compose service in the target stack. A selected target with `services` narrows to those names.
 - `excludeServices` is removed after the allowlist is applied. Task-wide exclusions and target exclusions are merged. This keeps a sidecar on its current image while the rest of the stack updates.
-- Services with a `build:` key are always skipped because they have no registry tag to pull.
+- Services with a `build:` key have no registry tag to pull and are filtered out before `compose pull`. When every selected service is built locally, the update runner runs `docker compose build` for those services and then recreates the stack instead of pulling.
 - A scheduled update task honors `io.zbejas.cetus.update=false` and `com.centurylinklabs.watchtower.enable=false` on a service. The Cetus label wins when both are present. Manual task runs, the stack Update button, and Update all ignore those labels.
 - The digest check stores `autoUpdateDisabled` for each service, so changed-only runs can skip a service whose only pending update is label-disabled.
-- Cetus pulls only the selected services, then runs `docker compose up -d --remove-orphans` for the whole project. If an updated service has running dependants through `depends_on`, `network_mode: service:...`, `ipc`, `pid`, `volumes_from`, or `links`, it adds `--force-recreate` for the whole stack so network and volume dependants reconnect. The health gate then watches the running stack, not just the pulled services.
+- Cetus pulls only the selected services, then runs `docker compose up -d --remove-orphans` for the whole project. `depends_on` startup ordering alone does not force a recreate. If an updated service is the provider for running dependants through `network_mode: service:...`, `ipc`, `pid`, `volumes_from`, or `links`, Cetus runs `up -d --remove-orphans --force-recreate --no-deps` for only the selected services and those dependants, not the whole stack. Updating a service that consumes `network_mode: service:...` does not recreate its provider or siblings. The health gate then watches the selected services and recreated dependants.
 - The label disables image updates, not dependency-driven restarts. A labelled service can still be recreated when the stack is force-recreated after another service updates.
 
 ### Health gate and rollback
@@ -96,8 +96,8 @@ snapshot -> pull selected services -> compose up -d
 ```
 
 - The compose file is snapshotted to `.cetus/snapshots` before the pull.
-- The health gate reads `docker compose ps`. It fails on a missing container, any state other than `running`, or an `unhealthy` health check. It passes after every selected service reports `running` and no service reports `starting` for 5 seconds.
-- If the grace period ends while services are still running with `health: starting`, the gate passes with a warning that names them. Images can ship health checks with long intervals, so waiting for the first result would guarantee a false rollback. The operation log still names every hard blocker with its state, health, and exit code, so a crash loop stays distinguishable from a slow check.
+- The health gate reads `docker compose ps` and reads each container healthcheck interval from `docker inspect`. It fails on a missing container, any state other than `running`, or an `unhealthy` health check. It passes after every selected service reports `running` and no service reports `starting` for 5 seconds.
+- Services whose healthcheck `Interval` is longer than `healthGraceSeconds` are treated as informational while running: the gate does not wait for their first check and notes them in the operation log. If the grace period ends while ordinary services are still running with `health: starting`, the gate passes with a warning that names them. Images can ship health checks with long intervals, so waiting for the first result would guarantee a false rollback. The operation log still names every hard blocker with its state, health, and exit code, so a crash loop stays distinguishable from a slow check.
 - One-shot services marked with `x-cetus-one-shot: true`, or `init*` services with `restart: no`, are excluded from the health gate.
 - Rollback restores the previous compose text and retags the previous image IDs before recreating containers. It does not restore volumes, named volumes, or external state.
 - `healthCheck: false` reports success after a clean `compose up`. `rollback: false` leaves the failed update in place and marks the operation failed.
@@ -150,18 +150,18 @@ The task routes for scheduled updates are owned by [API and MCP](api.md#tasks). 
 ## Gotchas & invariants
 
 - `docker buildx` is required for registry digests. Without the plugin the check reports `Registry digest lookup requires the Docker buildx plugin`, and Cetus does not guess an update. The manager and worker images install `docker-cli-buildx` next to the Compose plugin.
-- Docker Hub and GHCR limit unauthenticated manifest and layer requests. Remote results are cached for 10 minutes and errors preserve the previous digest. An update check can still return an error during a rate limit; the UI shows the failed count and per-image details instead of claiming the image is current. Add a credential in Settings > Registries and target the host that runs the stack, or keep a host-level `docker login` where Cetus can read it. A containerized manager must mount the host Docker config for that fallback; otherwise the container home has no login.
-- Task update targets skip while the registry cooldown is active. Manual queue entries wait; direct one-stack updates are still available from the stack page.
+- Docker Hub and GHCR limit unauthenticated manifest and layer requests. Remote results are cached for 10 minutes and errors preserve the previous digest for display while marking the service as not having a confirmed update. An update check can still return an error during a rate limit; the UI shows the failed count and per-image details instead of claiming the image is current. Add a credential in Settings > Registries and target the host that runs the stack, or keep a host-level `docker login` where Cetus can read it. A containerized manager must mount the host Docker config for that fallback; otherwise the container home has no login.
+- Task update targets and manual queue entries check the cooldown for their host and image registries. Paused entries stay queued while unaffected hosts and registries continue. Direct one-stack updates are still available from the stack page.
 - Rollback restores files and images, not application data. A database migration that runs on start is not reversed.
-- The health gate polls for at most `healthGraceSeconds`. A service still `starting` at the deadline is accepted when it is running and not unhealthy; the operation log names it and the result reports that health checks were still starting. A crashed, restarting, missing, or unhealthy service is rolled back.
-- Updates skip services with a `build:` key because they have no registry tag to pull. Build and publish those images outside Cetus.
-- `compose up` is not given the selected service list during an update, so dependencies and sidecars outside `services` are reconciled too. Only the selected services are pulled and health-checked.
+- The health gate polls for at most `healthGraceSeconds`. A service whose healthcheck interval exceeds the grace is informational while running. Any other service still `starting` at the deadline is accepted when it is running and not unhealthy; the operation log names it and the result reports that health checks were still starting. A crashed, restarting, missing, or unhealthy service is rolled back.
+- Updates skip services with a `build:` key during a pull because they have no registry tag. A build-only selection runs `docker compose build` instead. Mixed stacks pull only registry services; build and publish local images outside Cetus when you need them on other hosts.
+- `compose up` is not given the selected service list during a normal update, so dependencies and sidecars outside `services` are reconciled too. Only the selected services are pulled and health-checked. A runtime dependant recreate adds `--no-deps` and lists only the selected services plus their running dependants.
 - An empty or absent `excludeServices` means no exclusions. Excluding every service leaves nothing to update.
 - Bulk update skips stacks with a running operation, stacks the key cannot target, stacks with no pending digest update, and stacks whose only pending updates are excluded services. It reports started, queued, and skipped stacks in `BulkUpdateResult`.
 - Cetus worker stacks are filtered by the `cetus-worker` stack name or Compose project name. Keep that convention when changing the worker compose file.
 - Stack summaries reuse one `docker ps` snapshot and skip container stats. Only the stack detail page reads `docker stats`. Do not add per-stack `docker compose ps` calls back to the list path.
 - A scheduled update task with `onlyWhenUpdateAvailable` enabled does not pull when the digest check reports no change, and it narrows the pull to changed services. This keeps a fleet with unchanged images from spending registry pull quota every day.
-- After a rate-limit failure the cooldown pauses task update targets and queued manual updates for `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES`. The failed target waits for the next task run; use a shorter interval or run the task manually after the quota resets.
+- After a rate-limit failure the cooldown pauses only update targets and queued entries that share the failed host and registry for the longer of `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default 2) and the parsed `retry-after`. Short retry-after delays are retried inside the operation first. A failed target waits for the next task run; use a shorter interval or run the task manually after the quota resets.
 - Editing `cetus.json` `autoUpdate` no longer changes scheduling. Use the Tasks page or `/api/tasks`; legacy blocks are storage history only.
 
 ## Related docs

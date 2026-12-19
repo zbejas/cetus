@@ -84,7 +84,8 @@ import {
   LOCAL_HOST_ID,
 } from "../lib/hosts.ts";
 import { isCetusWorkerStackName } from "../lib/cetusWorker.ts";
-import { isRateLimitError, pullRateLimitBackoffMinutes } from "../lib/rateLimit.ts";
+import { isRateLimitError, pullRateLimitBackoffMinutes, registryForImage } from "../lib/rateLimit.ts";
+import { loadComposeServices, parseComposeServicesFromText, resolveUpdateComposeArgs } from "../lib/composeConfig.ts";
 import {
   clearRemoteStackDeleting,
   createStack,
@@ -131,6 +132,7 @@ import {
   addPendingWorker,
   getRemoteHost,
   getRemoteInventory,
+  getRemoteStack,
   endRemoteLogStream,
   endRemoteStackLogStream,
   failRemoteLogStream,
@@ -455,6 +457,21 @@ function stackOperationArgs(action: string, profiles: string[] = []): { args: st
     default:
       throw new ApiError(400, "invalid_action", `Unknown stack action: ${action}`);
   }
+}
+
+async function resolveStackUpdateArgs(
+  row: NonNullable<ReturnType<typeof getStackRow>>,
+  profiles: string[] = [],
+) {
+  const owner = getHostRow(row.hostId);
+  let services: Record<string, any> = {};
+  if (owner?.kind === "worker") {
+    const remote = getRemoteStack(row.hostId, row.name);
+    services = parseComposeServicesFromText(remote?.compose ?? "");
+  } else {
+    services = await loadComposeServices(row.dir, row.projectName, row.composeFile);
+  }
+  return resolveUpdateComposeArgs(services, profiles);
 }
 
 const mcpTools = [
@@ -942,7 +959,7 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
       if (action === "down" && args.confirm !== true) {
         throw new ApiError(422, "confirm_required", "Pass confirm: true to stop and remove the stack.");
       }
-      const spec = stackOperationArgs(action);
+      const spec = action === "update" ? await resolveStackUpdateArgs(row) : stackOperationArgs(action);
       return startComposeOperation({
         type: action as OperationType,
         stackId: row.id,
@@ -1232,6 +1249,37 @@ function sendWorker(ws: any, payload: Record<string, unknown>) {
   }
 }
 
+function authHandlerForRequest(request: Request, server: any) {
+  const clientIp = getClientIp(request) ?? server?.requestIP?.(request)?.address ?? null;
+  if (!clientIp) return auth.handler(request);
+  const headers = new Headers(request.headers);
+  headers.set("x-cetus-client-ip", clientIp);
+  return auth.handler(new Request(request, { headers }));
+}
+
+function workerStackRegistries(stackId: string | null) {
+  if (!stackId) return [];
+  const registries = new Set<string>();
+  const check = readUpdateCheck(stackId);
+  for (const service of check?.services ?? []) {
+    if (service.image) registries.add(registryForImage(service.image));
+  }
+  if (registries.size > 0) return [...registries];
+  const row = getStackRow(stackId);
+  if (row && getHostRow(row.hostId)?.kind !== "worker") {
+    try {
+      const services = parseComposeServicesFromText(fs.readFileSync(path.join(row.dir, row.composeFile), "utf8"));
+      for (const definition of Object.values(services)) {
+        const image = definition?.image ? String(definition.image) : "";
+        if (image) registries.add(registryForImage(image));
+      }
+    } catch {
+      // Fall back to a host-wide cooldown when the compose file cannot be read.
+    }
+  }
+  return [...registries];
+}
+
 async function handleWorkerMessage(ws: any, raw: unknown) {
   let message: any;
   try {
@@ -1246,7 +1294,9 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
     return;
   }
   if (!message || typeof message !== "object") return;
-  console.log("[cetus] worker message", message.type);
+  if (process.env.CETUS_DEBUG_WORKER_MESSAGES === "true") {
+    console.log("[cetus] worker message", message.type);
+  }
 
   if (message.type === "hello") {
     const info = message.info ?? {};
@@ -1355,17 +1405,42 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
 
   if (message.type === "snapshot") {
     const info = message.info ?? message.host?.info ?? {};
-    const stacks = Array.isArray(message.stacks) ? message.stacks : [];
-    db.update(schema.host).set({
-      status: "online",
-      lastSeenAt: new Date(),
-      dockerVersion: info.dockerVersion ?? hostRow.dockerVersion,
-      os: info.os ?? hostRow.os,
-      arch: info.arch ?? hostRow.arch,
-      cpus: info.cpus ?? hostRow.cpus,
-      memory: info.memory ?? hostRow.memory,
-      info: JSON.stringify(info),
-    }).where(eq(schema.host.id, hostId)).run();
+    const existingStacks = new Map((getRemoteHost(hostId)?.stacks ?? []).map((stack) => [stack.name, stack]));
+    const stacks = (Array.isArray(message.stacks) ? message.stacks : [])
+      .filter((stack: any) => stack && typeof stack === "object" && typeof stack.name === "string")
+      .map((stack: any) => {
+        const existing = existingStacks.get(stack.name);
+        return {
+          ...stack,
+          compose: typeof stack.compose === "string" ? stack.compose : existing?.compose ?? "",
+          env: typeof stack.env === "string" ? stack.env : existing?.env ?? "",
+        };
+      });
+    const infoJson = JSON.stringify(info);
+    const dockerVersion = info.dockerVersion ?? hostRow.dockerVersion;
+    const os = info.os ?? hostRow.os;
+    const arch = info.arch ?? hostRow.arch;
+    const cpus = info.cpus ?? hostRow.cpus;
+    const memory = info.memory ?? hostRow.memory;
+    const infoChanged = hostRow.info !== infoJson
+      || hostRow.dockerVersion !== dockerVersion
+      || hostRow.os !== os
+      || hostRow.arch !== arch
+      || hostRow.cpus !== cpus
+      || hostRow.memory !== memory;
+    const lastSeenStale = !hostRow.lastSeenAt || Date.now() - hostRow.lastSeenAt.getTime() >= 60_000;
+    if (hostRow.status !== "online" || infoChanged || lastSeenStale) {
+      db.update(schema.host).set({
+        status: "online",
+        lastSeenAt: new Date(),
+        dockerVersion,
+        os,
+        arch,
+        cpus,
+        memory,
+        info: infoJson,
+      }).where(eq(schema.host.id, hostId)).run();
+    }
     syncRemoteStacks(hostId, stacks);
     registerWorker({
       hostId,
@@ -1380,7 +1455,12 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
   }
 
   if (message.type === "heartbeat") {
-    db.update(schema.host).set({ status: "online", lastSeenAt: new Date() }).where(eq(schema.host.id, hostId)).run();
+    const fresh = hostRow.status === "online"
+      && hostRow.lastSeenAt
+      && Date.now() - hostRow.lastSeenAt.getTime() < 60_000;
+    if (!fresh) {
+      db.update(schema.host).set({ status: "online", lastSeenAt: new Date() }).where(eq(schema.host.id, hostId)).run();
+    }
     return;
   }
 
@@ -1396,6 +1476,25 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
     if (operation?.hostId !== hostId) return;
     if (operation.status !== "running") return;
     const status = message.status === "success" ? "success" : "failed";
+    if (
+      status === "failed"
+      && operation.stackId
+      && (message.rateLimited === true || isRateLimitError(operation.output ?? ""))
+    ) {
+      const reported = Array.isArray(message.rateLimitedRegistries)
+        ? message.rateLimitedRegistries.map(String).filter(Boolean)
+        : [];
+      const registries = reported.length > 0 ? reported : workerStackRegistries(operation.stackId);
+      const retryAfter = Number(message.retryAfterSeconds);
+      const minutes = Math.max(
+        pullRateLimitBackoffMinutes(),
+        Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter / 60) : 0,
+      );
+      const cooldownHostId = operation.hostId ?? getStackRow(operation.stackId)?.hostId;
+      if (cooldownHostId) {
+        setAutoUpdateCooldown({ hostId: cooldownHostId, registries, minutes });
+      }
+    }
     finishOperation(String(message.operationId), status, typeof message.exitCode === "number" ? message.exitCode : null);
     if (operation?.stackId) {
       if (operation.type === "delete") {
@@ -1407,9 +1506,6 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
         if (operation.hostId && operation.stackName) {
           clearRemoteStackDeleting(operation.hostId, operation.stackName);
         }
-      }
-      if (message.rateLimited === true || isRateLimitError(operation.output ?? "")) {
-        setAutoUpdateCooldown(pullRateLimitBackoffMinutes());
       }
       const taskTarget = db.select({ id: schema.taskRunTarget.id }).from(schema.taskRunTarget)
         .where(eq(schema.taskRunTarget.operationId, operation.id))
@@ -1632,6 +1728,10 @@ export async function createApp() {
       .set({ status: "offline" })
       .where(and(eq(schema.host.kind, "worker"), eq(schema.host.status, "online"), lt(schema.host.lastSeenAt, cutoff)))
       .run();
+    const localHost = getHostRow(LOCAL_HOST_ID);
+    if (localHost && (!localHost.lastSeenAt || Date.now() - localHost.lastSeenAt.getTime() >= 60_000)) {
+      db.update(schema.host).set({ lastSeenAt: new Date() }).where(eq(schema.host.id, LOCAL_HOST_ID)).run();
+    }
   }, 30_000);
 
   recoverInterruptedBackups();
@@ -1822,7 +1922,7 @@ export async function createApp() {
         }
         if (!check.available) continue;
         for (const service of check.services) {
-          if (!service.updateAvailable) continue;
+          if (!service.updateAvailable || service.error) continue;
           updates.push({
             stackId: stack.id,
             stackName: stack.displayName,
@@ -2256,7 +2356,9 @@ export async function createApp() {
         }
         return startDeleteOperation(row.id, actor, request);
       }
-      const spec = stackOperationArgs(params.action, body.profiles ?? []);
+      const spec = params.action === "update"
+        ? await resolveStackUpdateArgs(row, body.profiles ?? [])
+        : stackOperationArgs(params.action, body.profiles ?? []);
       return startComposeOperation({
         type: params.action as OperationType,
         stackId: row.id,
@@ -3354,20 +3456,20 @@ export async function createApp() {
       return Array.from(await getStats().then((map) => map.entries())).map(([name, stats]) => ({ name, ...stats }));
     });
 
-  app.all("/api/auth/*", ({ request, set }) => {
+  app.all("/api/auth/*", ({ request, set, server }) => {
     const pathname = new URL(request.url).pathname;
     if (pathname === "/api/auth/sign-up/email" || pathname.startsWith("/api/auth/sign-up/")) {
       set.status = 403;
       return { error: { code: "signup_disabled", message: "Public sign-up is disabled. Ask an admin for an account." } };
     }
-    return auth.handler(request);
+    return authHandlerForRequest(request, server);
   });
 
   const webDist = path.resolve("dist/web");
-  app.get("/*", async ({ request, params, set }) => {
+  app.get("/*", async ({ request, params, set, server }) => {
     const pathname = new URL(request.url).pathname;
     if (pathname.startsWith("/api/auth/")) {
-      return auth.handler(request);
+      return authHandlerForRequest(request, server);
     }
     if (pathname.startsWith("/api/")) {
       set.status = 404;

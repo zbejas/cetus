@@ -44,9 +44,11 @@ Run one manager per SQLite database. The schedulers and worker registry are in-p
 | `apps/server/src/lib/autoUpdateRunner.ts` | Health-gated update execution and rollback |
 | `apps/server/src/lib/notifications.ts` | Email, ntfy, and webhook delivery and delivery log |
 | `apps/server/src/lib/mailer.ts` | SMTP transport and test messages |
-| `apps/server/src/lib/autoUpdateState.ts` | Registry pull rate-limit cooldown |
+| `apps/server/src/lib/autoUpdateState.ts` | Per-host, per-registry pull rate-limit cooldown |
 | `apps/server/src/lib/updateCheckState.ts` | Update-check cache and per-stack results |
 | `apps/server/src/lib/composeConfig.ts` | Compose parsing and normalization helpers |
+| `apps/server/src/lib/snapshots.ts` | Snapshot file listing and per-stack retention |
+| `apps/server/src/lib/stackNames.ts` | Shared path-safe stack name validation |
 | `apps/server/src/lib/cron.ts` | Five-field cron matching with timezone support |
 | `apps/server/src/lib/invites.ts` | Invite creation, hashing, lookup, revocation |
 | `apps/server/src/lib/preferences.ts` | Per-user palette preference |
@@ -142,9 +144,10 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 ### SQLite and hot paths
 
 - WAL mode, `synchronous=NORMAL`, a 5-second busy timeout, a 32 MB page cache, a 128 MB mmap window, memory temp storage, and a 64 MB WAL size limit.
-- `PRAGMA optimize` runs at startup and after the daily retention delete. `PRAGMA wal_checkpoint(PASSIVE)` follows the retention delete.
+- `PRAGMA optimize` runs at startup and after the daily retention delete. `PRAGMA wal_checkpoint(TRUNCATE)` follows the retention delete so the WAL file shrinks.
 - Indexes cover the query shapes that grow with fleet size: stack host and status counts, operation stack/status and start time, audit stack and time, notification delivery time, session expiry, and verification identifiers.
 - `listStacks` reads one `docker ps -a` snapshot and reuses it for every stack. It skips `docker stats`. Stack detail reads container stats only for the stack being viewed.
+- Worker snapshots read containers with one `docker ps` call and send compose and env text only when their hashes change. The manager merges delta snapshots with the previous cached text and skips unchanged stack rows; worker host heartbeats and snapshot metadata writes are throttled to once a minute when nothing changed.
 - Update-check rows are read with a primary-key range on the `setting` table instead of scanning every setting.
 - Due tasks use `task_enabled_next_idx` on `task(enabled, next_run_at)`. Run history reads by task and start time, and target rows are indexed by run and operation id.
 - The operations list is compact by default in the browser: it omits retained output, and the Activity dialog fetches the full output for the selected operation.
@@ -168,12 +171,12 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 
 - The update-check sweep runs 15 seconds after boot and then every six hours. It skips stacks checked in the last hour and stacks currently updating.
 - The task scheduler ticks every 15 seconds, starts due tasks, catches up missed one-time tasks and records missed recurring ticks at boot, and computes next runs in each task timezone. Update targets run concurrently up to `CETUS_TASK_CONCURRENCY` (default 2); lifecycle targets run sequentially. See [Tasks](tasks.md).
-- A registry rate-limit failure pauses task update targets and queued manual updates for `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default six hours).
-- Manual fleet updates use the persistent `update_queue` table. The manager starts one entry at a time by default, advances when the operation finishes, and keeps the queue across restarts.
+- A failed registry pull that matches a structured rate limit records a cooldown for that host and registry only. Short `retry-after` delays retry inside the update operation first; the cooldown default is 2 minutes (`CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES`).
+- Manual fleet updates use the persistent `update_queue` table. The manager starts one entry at a time by default, advances when the operation finishes, keeps paused entries queued while unaffected hosts and registries continue, and keeps the queue across restarts.
 - Cetus worker stacks are hidden from fleet lists, update sweeps, and bulk updates. Update tasks can still target a Cetus stack through the manager or worker self-update helper; lifecycle tasks exclude every Cetus stack.
-- Update execution runs the health gate and rolls back to the previous compose file and image ids on failure. See [Updates](updates.md).
+- Update execution runs the health gate and rolls back to the previous compose file and image ids on failure. The health gate reads real healthcheck intervals and treats intervals longer than the grace period as informational. See [Updates](updates.md).
 - The backup scheduler ticks every minute, runs a daily backup at `CETUS_BACKUP_CRON`, and prunes older archives to `CETUS_BACKUP_KEEP`. See [Backups](backups.md).
-- The retention job runs daily and deletes audit rows older than `CETUS_AUDIT_RETENTION_DAYS`, notification deliveries older than `CETUS_NOTIFICATION_RETENTION_DAYS`, task runs older than 30 days, and all but the newest 200 runs per task.
+- The retention job runs daily and deletes audit rows older than `CETUS_AUDIT_RETENTION_DAYS`, notification deliveries older than `CETUS_NOTIFICATION_RETENTION_DAYS`, finished operations and their log files older than `CETUS_OPERATION_RETENTION_DAYS`, expired sessions and verification rows, task runs older than 30 days and all but the newest 200 runs per task, local snapshot history beyond `CETUS_SNAPSHOT_KEEP`, and orphan `updatecheck:` and `autoupdate.next:` settings for deleted or hidden stacks.
 
 ### Frontend routes
 

@@ -156,6 +156,8 @@ export const config = {
   updateCheckEnabled: process.env.CETUS_UPDATE_CHECK_ENABLED !== "false",
   auditRetentionDays: Math.max(1, Number(process.env.CETUS_AUDIT_RETENTION_DAYS ?? 90) || 90),
   notificationRetentionDays: Math.max(1, Number(process.env.CETUS_NOTIFICATION_RETENTION_DAYS ?? 30) || 30),
+  operationRetentionDays: Math.max(1, Number(process.env.CETUS_OPERATION_RETENTION_DAYS ?? 30) || 30),
+  snapshotKeep: Math.min(200, Math.max(1, Number(process.env.CETUS_SNAPSHOT_KEEP ?? 20) || 20)),
   trustProxy: boolValue("trustProxy", process.env.CETUS_TRUST_PROXY === "true"),
   dockerDetected: false,
   allowStacksDirChange: process.env.CETUS_ALLOW_STACKS_DIR_CHANGE === "true",

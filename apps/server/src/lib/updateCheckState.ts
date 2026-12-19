@@ -52,7 +52,7 @@ function mergeWithPrevious(stackId: string, next: UpdateCheckResult): UpdateChec
         ...service,
         currentDigest: service.currentDigest ?? prior.currentDigest,
         latestDigest: service.latestDigest ?? prior.latestDigest,
-        updateAvailable: service.latestDigest ? service.updateAvailable : prior.updateAvailable,
+        updateAvailable: service.latestDigest ? service.updateAvailable : false,
       };
     }),
   };

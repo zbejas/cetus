@@ -6,7 +6,8 @@ import * as schema from "../db/schema.ts";
 import { getHostRow } from "./hosts.ts";
 import { getStackRow } from "./stacks.ts";
 import { readAutoUpdateCooldown } from "./autoUpdateState.ts";
-import { pendingUpdateServices } from "./updateCheckState.ts";
+import { registryForImage } from "./rateLimit.ts";
+import { pendingUpdateServices, readUpdateCheck } from "./updateCheckState.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
 import {
   getOperation,
@@ -42,6 +43,17 @@ function parseConfig(row: QueueRow): UpdateRunConfig {
   } catch {
     return manualUpdateRunConfig();
   }
+}
+
+function stackRegistries(stackId: string): string[] {
+  const check = readUpdateCheck(stackId);
+  if (!check || !Array.isArray(check.services)) return [];
+  return Array.from(new Set(
+    check.services
+      .map((service) => String(service.image ?? "").trim())
+      .filter(Boolean)
+      .map((image) => registryForImage(image)),
+  ));
 }
 
 function toEntry(row: QueueRow): UpdateQueueEntry {
@@ -189,18 +201,27 @@ export function startNextQueuedUpdate() {
   if (draining) return;
   draining = true;
   try {
-    if (readAutoUpdateCooldown()) return;
     const limit = queueConcurrency();
     let running = db.select({ count: sql<number>`count(*)` }).from(schema.updateQueue)
       .where(eq(schema.updateQueue.status, "running"))
       .get();
     let runningCount = Number(running?.count ?? 0);
+    const pausedIds = new Set<string>();
     while (runningCount < limit) {
-      const row = db.select().from(schema.updateQueue)
+      const rows = db.select().from(schema.updateQueue)
         .where(eq(schema.updateQueue.status, "queued"))
         .orderBy(asc(schema.updateQueue.position), asc(schema.updateQueue.createdAt))
-        .get();
+        .all();
+      const row = rows.find((candidate) => !pausedIds.has(candidate.id));
       if (!row) break;
+      const pausedUntil = readAutoUpdateCooldown({
+        hostId: row.hostId,
+        registries: stackRegistries(row.stackId),
+      });
+      if (pausedUntil) {
+        pausedIds.add(row.id);
+        continue;
+      }
       const stack = getStackRow(row.stackId);
       if (!stack) {
         markQueueEntry(row.id, { status: "failed", error: "The stack is no longer indexed.", finishedAt: new Date() });

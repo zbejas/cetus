@@ -41,9 +41,12 @@ describe("stack validation", () => {
   test("stack names are path safe", () => {
     expect(safeStackName("hello-cetus")).toBe(true);
     expect(safeStackName("hello_cetus")).toBe(true);
-    expect(safeStackName("Hello")).toBe(false);
+    expect(safeStackName("Hello")).toBe(true);
+    expect(safeStackName("Zonos_old")).toBe(true);
+    expect(safeStackName("a.b")).toBe(true);
     expect(safeStackName("../escape")).toBe(false);
     expect(safeStackName("with space")).toBe(false);
+    expect(safeStackName(".hidden")).toBe(false);
   });
 
   test("the Cetus worker stack is hidden from fleet lists", () => {

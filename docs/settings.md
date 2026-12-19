@@ -28,7 +28,9 @@ These are the only values that must be set outside the database:
 | `CETUS_TASK_CONCURRENCY` | `2` | Maximum concurrent update targets in task runs, clamped to 1-8 |
 | `CETUS_SELF_PROJECT` | none | Compose project name that identifies the manager stack for lifecycle exclusion when Docker self-inspection is unavailable. Production fails closed until detection or this value is set |
 | `CETUS_UPDATE_QUEUE_CONCURRENCY` | `1` | Maximum manual update queue entries running at once, clamped to 1-8 |
-| `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` | `360` | Pause task update targets and queued manual updates after a registry pull rate limit, clamped to 5-1440 |
+| `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` | `2` | Pause update targets and queued updates that share a rate-limited host and registry, clamped to 1-1440. Short `retry-after` delays retry inside the operation first |
+| `CETUS_OPERATION_RETENTION_DAYS` | `30` | Finished operation rows and their log files older than this are pruned daily |
+| `CETUS_SNAPSHOT_KEEP` | `20` | Newest snapshot files kept per stack on local disks and workers, clamped to 1-200 |
 | `CETUS_AUDIT_RETENTION_DAYS` | `90` | Audit rows older than this are pruned daily |
 | `CETUS_NOTIFICATION_RETENTION_DAYS` | `30` | Notification delivery rows older than this are pruned daily |
 
@@ -41,7 +43,7 @@ These are the only values that must be set outside the database:
 | Public URL | `settings.publicUrl` | Links, worker enrollment URL, auth issuer on next start |
 | Stacks directory | `settings.stacksDir` | Local Compose scan root |
 | Allowed origins | `settings.allowedOrigins` | Extra CORS and auth origins |
-| Trust proxy | `settings.trustProxy` | Honors forwarding headers for audit IPs |
+| Trust proxy | `settings.trustProxy` | Honors forwarding headers for audit IPs and Better Auth client IP rate limiting |
 
 Schedules are not settings. A legacy `settings.autoUpdate` row may remain after the one-time Tasks migration, but it is not read. See [Tasks](tasks.md) for schedules and migration.
 
@@ -208,6 +210,7 @@ The response includes `changed`, `reindexRequired`, and the normalized settings 
 - SMTP and notification channel changes apply immediately.
 - Registry credential changes rewrite the Docker config immediately. A worker that is offline receives the latest config on reconnect.
 - Allowed origins update Cetus origin checks immediately. Restart if a proxy or auth provider still rejects a new origin.
+- Trust proxy applies immediately to audit IP capture and the Better Auth client IP rate-limit key. Cetus injects a trusted client IP header for Better Auth after resolving the forwarding headers or socket address.
 - Port, bind address, data directory, database path, and secret files are bootstrap-only.
 - User passwords, API keys, hosts, stacks, operations, and audit rows already live in SQLite.
 

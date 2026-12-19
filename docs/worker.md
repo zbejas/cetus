@@ -12,6 +12,8 @@ Cetus workers are headless processes that dial out to one manager. This slice co
 | `apps/server/src/lib/taskTargets.ts` | Offline worker target availability and target resolution |
 | `apps/server/src/lib/hosts.ts` | Host summaries and inventory, including remote snapshots |
 | `apps/server/src/lib/stacks.ts` | `syncRemoteStacks` and remote stack detail reads |
+| `apps/server/src/lib/stackNames.ts` | Shared path-safe stack name validation for manager and worker |
+| `apps/server/src/lib/snapshots.ts` | Snapshot file listing and per-stack retention |
 | `apps/server/src/http/app.ts` | `/api/hosts/enroll` and `/api/ws/worker` |
 | `compose/worker.yaml` | Worker container recipe |
 
@@ -76,7 +78,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 |---|---|---|
 | Worker to manager | `hello` | Token or host ID plus secret, worker name, host info |
 | Manager to worker | `enrolled` | Host ID, optional one-time secret, manager version |
-| Worker to manager | `snapshot` | Host info, stacks, compose and env text, services, inventory |
+| Worker to manager | `snapshot` | Host info, stacks, services, inventory, and compose/env text with hashes when changed |
 | Worker to manager | `heartbeat` | Liveness |
 | Manager to worker | `command` | Operation ID, stack name, Compose args, optional second command |
 | Manager to worker | `auto-update` | Operation ID, compose file, project name, and update config |
@@ -120,7 +122,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - Enrollment with a 15-minute single-use token.
 - Reconnect with a stored worker secret.
 - Host status and inventory in the manager.
-- Remote stack list, services, health, CPU and memory samples.
+- Remote stack list, services, health, CPU and memory samples. A snapshot reads containers once with `docker ps` and matches Compose project and service labels instead of running `docker compose ps` per stack. Compose and env text are omitted when their hashes did not change; the manager keeps the previous cached text for delta snapshots and the worker clears its cache on reconnect so the first snapshot is full.
 - Deploy, start, stop, restart, down, and update through the manager.
 - Per-service start, stop, and restart through the manager.
 - Log reads through the manager, including live container log streams over `container.logs.start`, `container.logs.chunk`, and `container.logs.stop`.
@@ -146,7 +148,9 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 
 ## Gotchas
 
-- The manager stores a worker stack's compose and env text from the last snapshot. The worker is the source of truth on disk. After a successful `compose.write`, the manager updates its cache from the acknowledgement.
+- The manager stores a worker stack's compose and env text from the last snapshot. A delta snapshot omits unchanged compose and env text, and the manager preserves its previous cached text for that stack. The worker is the source of truth on disk. After a successful `compose.write`, the manager updates its cache from the acknowledgement.
+- Worker snapshots include service state from a single `docker ps` call, and the stats sampler runs every 30 seconds. Workers prune `.cetus/snapshots` per stack to `CETUS_SNAPSHOT_KEEP` at startup and every six hours. Set `CETUS_DEBUG_WORKER_MESSAGES=true` on the manager only while debugging to log every worker WebSocket message type; it is off by default.
+- Stack names allow letters, numbers, dots, dashes, and underscores, and must start with a letter or number. This keeps existing Compose directories such as `Zonos_old` manageable while still rejecting path traversal and spaces.
 - A worker compose write uses `baseHash` to detect an out-of-band change. A conflict leaves the worker file untouched and returns `409` to the editor.
 - A worker delete moves the stack directory to `data/trash` on the worker, not on the manager. Back up the worker data directory if trash needs to survive a host loss.
 - A worker command is not idempotent if the WebSocket drops after the command starts. The operation row keeps the error, and the worker sends a fresh snapshot on reconnect.

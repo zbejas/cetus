@@ -701,11 +701,26 @@ export function startAutoUpdateOperation(
         (chunk) => appendOutput(operation.id, chunk),
       );
       if (result.rateLimited) {
+        const requestedMinutes = Math.max(
+          pullRateLimitBackoffMinutes(),
+          Math.ceil((result.retryAfterSeconds ?? 0) / 60),
+        );
+        const minutes = Number.isFinite(requestedMinutes)
+          ? Math.max(1, Math.min(1440, Math.floor(requestedMinutes)))
+          : pullRateLimitBackoffMinutes();
+        const registries = result.rateLimitedRegistries ?? [];
+        setAutoUpdateCooldown({
+          hostId: stackRow.hostId,
+          registries,
+          minutes,
+        });
+        const scope = registries.length > 0
+          ? ` for ${registries.join(", ")}`
+          : " on this host";
         appendOutput(
           operation.id,
-          `\n[cetus] Registry pull limit reached. Scheduled updates pause for ${pullRateLimitBackoffMinutes()} minutes.\n`,
+          `\n[cetus] Registry pull limit reached${scope}. Updates pause for ${minutes} minutes.\n`,
         );
-        setAutoUpdateCooldown(pullRateLimitBackoffMinutes());
       }
       const succeeded = result.status === "success" || result.status === "skipped";
       finishOperation(operation.id, succeeded ? "success" : "failed", succeeded ? 0 : 1);
