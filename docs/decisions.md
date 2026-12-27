@@ -1,6 +1,6 @@
 # Cetus decision log
 
-- **As of:** 2026-12-07
+- **As of:** 2026-12-27
 - **Scope:** product, architecture, security, and delivery decisions locked during planning
 - **Status:** decisions are binding for v1 unless a later entry supersedes them
 
@@ -21,6 +21,9 @@
 | P11 | Vocabulary is hosts, stacks, services | Docker-native and familiar. |
 | P12 | Mobile gets full parity, using sheets and full-screen editors | Operator requested it explicitly. |
 | P13 | English only in v1, with strings externalized | Avoids translation workflow scope while keeping the door open. |
+| P14 | Host groups are manager-side metadata for organizing hosts by location or segment: one group per host including the local manager, with Ungrouped as the derived fallback and no worker protocol or host file change | Gives the fleet a shared vocabulary for locations and segments without adding a second infrastructure layer. |
+| P15 | Grouped fleet views default when any named group exists, with a persisted Flat/Grouped toggle on Stacks and persisted collapse state on Overview, Stacks, and Hosts; zero named groups keep the existing flat views | Reuses the unified fleet lists while letting grouped fleets switch back to flat. |
+| P16 | Search or jump includes containers from `/api/logs/sources`, respects actor access, and opens the Logs deep link | Shortens the path from fleet search to a container's live logs. |
 
 ## Architecture
 
@@ -59,6 +62,8 @@
 | S12 | Host shell is not shipped | It requires a privileged worker and is a real host boundary. |
 | S13 | Docker rootful only in v1, detect and warn on rootless and Podman | Keeps the support matrix honest. |
 | S14 | Destructive stack delete moves the directory to trash | File safety and recoverability. |
+| S15 | API keys, registry credentials, and user grants support live host group targets. Key host access is the union of explicit hosts and current group hosts with stack targets as an AND restriction; registry credentials expand effective hosts live and resync auth; user grants are a union allow-list that restricts only when present, with admin bypass and admin-only `grants:write` | Group membership changes often; targets should follow membership without editing every key, credential, or user. |
+| S16 | Host group management and actions, host group assignment, API key creation, and registry credential changes are audited with group scope ids | Shared group-scoped access needs a reviewable trail in the audit log. |
 
 ## Operations
 
@@ -88,6 +93,8 @@
 | O22 | Legacy schedule migration is one-time, marked by `tasks.migratedAt`, with a stored `tasks.migrationReport` | No repeated imports, visible skipped entries, and no silent second schedule model. |
 | O23 | Update targets are concurrent up to `CETUS_TASK_CONCURRENCY`; lifecycle targets are sequential; runs keep 30 days and the newest 200 per task | Bounds pull bursts and disk growth while keeping enough history to inspect failures. |
 | O24 | Tasks do not run shell commands or chain actions in v1, and there are no task MCP tools in v1 | Keeps the action set structured, auditable, and aligned with the existing operation model. |
+| O25 | Group actions run server-side for start, stop, restart, and update on a named group or Ungrouped: scope checks and key/grant filtering apply, offline hosts and stacks with running operations skip, Cetus stacks are excluded, update reuses the persistent update queue, lifecycle dispatches per-stack operations, stop requires UI confirmation, and each action writes `hostgroup.action` | One safe action surface per group without duplicating stack operation logic. |
+| O26 | Tasks can target multiple host groups plus Ungrouped with live resolution, stack exclusions, and down remaining selected-only. `task_group` rows cascade on group delete. Restricted keys cannot create or see all-stack or group tasks; restricted user tasks resolve with the creator's live grants at run time and a missing creator resolves no targets. Update group tasks include Cetus stacks through self-update; lifecycle tasks exclude Cetus stacks | Combines location-based fleet automation with the existing safety and ownership rules. |
 
 ## Delivery
 
@@ -110,8 +117,13 @@
 
 The former fleet-default plus stack-override auto-update schedule model is superseded by O5 and O17-O24. Legacy `settings.autoUpdate` and `cetus.json` `autoUpdate` values are migration input only; they are not read after the Tasks migration. The update execution, health gate, rollback, and registry decisions O6-O8 remain current.
 
+P7 and P10 described flat-only unified views before host groups existed. P14 and P15 refine them: stacks and hosts remain one unified fleet view, with optional host groups that turn on grouped views and a persisted Flat/Grouped toggle on Stacks; zero named groups keep the flat layout. The original flat-list wording stays as historical context.
+
+S4 grants are implemented in S15 and [Host groups](host-groups.md): user grants are a union allow-list of hosts, groups, and stacks that restricts only when present, with admin bypass and `grants:write` limited to the admin role. The original S4 wording stays as historical context.
+
 ## Related docs
 
+- [Host groups](host-groups.md)
 - [Tasks](tasks.md)
 - [Updates](updates.md)
 - [Competitive comparison](competitive.md)

@@ -187,6 +187,8 @@ export function planTaskMigration(
         targetMode: "all",
         targets: [],
         excludeStackIds: stacks.filter((stack) => overrides.has(stack.id)).map((stack) => stack.id),
+        groupIds: [],
+        includeUngrouped: false,
         schedule: schedule(resolved.cron, resolved.timezone),
         updateOptions: updateOptions(global, true),
       };
@@ -220,6 +222,8 @@ export function planTaskMigration(
       targetMode: "selected",
       targets: [target],
       excludeStackIds: [],
+      groupIds: [],
+      includeUngrouped: false,
       schedule: schedule(resolved.cron, resolved.timezone),
       updateOptions: updateOptions(override, false),
     };
@@ -317,6 +321,7 @@ function databaseStore(executor: MigrationDb): TaskMigrationStore {
         enabled: input.enabled,
         targetMode: input.targetMode,
         excludeStackIds: JSON.stringify(input.excludeStackIds),
+        includeUngrouped: input.includeUngrouped,
         scheduleKind: input.schedule.kind,
         timezone: input.schedule.timezone,
         onceAt: input.schedule.onceAt ? new Date(input.schedule.onceAt) : null,

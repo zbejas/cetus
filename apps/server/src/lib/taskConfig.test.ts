@@ -1,5 +1,35 @@
-import { describe, expect, test } from "bun:test";
-import { taskSummaryFromRow, validateTaskInput, type TaskStackRef } from "./taskConfig.ts";
+import { afterAll, beforeEach, describe, expect, test, mock } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Database } from "bun:sqlite";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import type { ActorAccess } from "./security.ts";
+import type { TaskStackRef } from "./taskConfig.ts";
+import { ApiError } from "./errors.ts";
+import * as schema from "../db/schema.ts";
+import { CREATE_SQL } from "../db/sql.ts";
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cetus-task-config-test-"));
+const originalDataDir = process.env.CETUS_DATA_DIR;
+const originalDbPath = process.env.CETUS_DB_PATH;
+const originalAuthSecret = process.env.CETUS_AUTH_SECRET;
+process.env.CETUS_DATA_DIR = dataDir;
+process.env.CETUS_DB_PATH = path.join(dataDir, "cetus.db");
+process.env.CETUS_AUTH_SECRET = "test-secret";
+
+const sqlite = new Database(":memory:");
+sqlite.exec("PRAGMA foreign_keys = ON;");
+sqlite.exec(CREATE_SQL);
+const testDb = drizzle(sqlite, { schema });
+
+mock.module("../db/index.ts", () => ({
+  db: testDb,
+  sqlite,
+  runDatabaseMaintenance: () => {},
+}));
+
+const { taskSummaryFromRow, validateTaskInput } = await import("./taskConfig.ts");
 
 const stacks = new Map<string, TaskStackRef>([
   ["stack-a", { id: "stack-a", hostId: "host-local", name: "arrs", projectName: "arrs" }],
@@ -8,6 +38,37 @@ const stacks = new Map<string, TaskStackRef>([
 ]);
 
 const lookupStack = (id: string) => stacks.get(id) ?? null;
+
+const keyAccess = (hostIds: string[], stackIds: string[] = []): ActorAccess => ({
+  kind: "key",
+  restricted: hostIds.length > 0 || stackIds.length > 0,
+  hostRestricted: hostIds.length > 0,
+  stackRestricted: stackIds.length > 0,
+  allowedHostIds: hostIds,
+  allowedStackIds: stackIds,
+});
+
+const userAccess = (hostIds: string[], stackIds: string[]): ActorAccess => ({
+  kind: "user",
+  restricted: true,
+  hostRestricted: true,
+  stackRestricted: true,
+  allowedHostIds: hostIds,
+  allowedStackIds: stackIds,
+});
+
+function insertGroup(id: string) {
+  testDb.insert(schema.hostGroup).values({ id, name: id }).run();
+}
+
+function captureError(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  return null;
+}
 
 function cronTask(overrides: Record<string, unknown> = {}) {
   return {
@@ -23,6 +84,22 @@ function cronTask(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+afterAll(() => {
+  mock.restore();
+  sqlite.close();
+  fs.rmSync(dataDir, { recursive: true, force: true });
+  if (originalDataDir === undefined) delete process.env.CETUS_DATA_DIR;
+  else process.env.CETUS_DATA_DIR = originalDataDir;
+  if (originalDbPath === undefined) delete process.env.CETUS_DB_PATH;
+  else process.env.CETUS_DB_PATH = originalDbPath;
+  if (originalAuthSecret === undefined) delete process.env.CETUS_AUTH_SECRET;
+  else process.env.CETUS_AUTH_SECRET = originalAuthSecret;
+});
+
+beforeEach(() => {
+  testDb.delete(schema.hostGroup).run();
+});
 
 describe("task config validation", () => {
   test("task summaries survive malformed stored dates", () => {
@@ -82,6 +159,8 @@ describe("task config validation", () => {
     expect(task.description).toBe("keep it short");
     expect(task.targets[0].services).toEqual(["web", "db"]);
     expect(task.targets[0].excludeServices).toEqual(["gluetun"]);
+    expect(task.groupIds).toEqual([]);
+    expect(task.includeUngrouped).toBe(false);
     expect(task.updateOptions).toEqual({
       onlyWhenUpdateAvailable: false,
       healthCheck: false,
@@ -153,6 +232,8 @@ describe("task config validation", () => {
     expect(() => validateTaskInput(cronTask({
       schedule: { kind: "interval", timezone: "UTC", intervalMinutes: 43_201 },
     }), { lookupStack })).toThrow();
+    expect(() => validateTaskInput(cronTask({ targetMode: "weird" }), { lookupStack }))
+      .toThrow("Target mode must be all, selected, or group.");
   });
 
   test("down tasks must use selected targets and no service selection", () => {
@@ -206,6 +287,121 @@ describe("task config validation", () => {
     expect(selected.excludeStackIds).toEqual([]);
   });
 
+  test("group mode accepts groups and ungrouped and normalizes exclusions", () => {
+    insertGroup("group-a");
+    insertGroup("group-b");
+    const grouped = validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: [" group-a ", "group-a", "group-b"],
+      includeUngrouped: true,
+      excludeStackIds: ["stack-a", " stack-b ", "stack-a"],
+    }), { lookupStack });
+    expect(grouped.targetMode).toBe("group");
+    expect(grouped.targets).toEqual([]);
+    expect(grouped.groupIds).toEqual(["group-a", "group-b"]);
+    expect(grouped.includeUngrouped).toBe(true);
+    expect(grouped.excludeStackIds).toEqual(["stack-a", "stack-b"]);
+
+    const ungroupedOnly = validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      includeUngrouped: true,
+    }), { lookupStack });
+    expect(ungroupedOnly.groupIds).toEqual([]);
+    expect(ungroupedOnly.includeUngrouped).toBe(true);
+
+    const groupOnly = validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: ["group-a"],
+    }), { lookupStack });
+    expect(groupOnly.includeUngrouped).toBe(false);
+  });
+
+  test("group mode rejects empty selection, individual targets, unknown groups, and down", () => {
+    insertGroup("group-a");
+    const emptyError = captureError(() => validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: [],
+      includeUngrouped: false,
+    }), { lookupStack }));
+    expect(emptyError).toBeInstanceOf(ApiError);
+    if (!(emptyError instanceof ApiError)) throw new Error("expected ApiError");
+    expect(emptyError.status).toBe(422);
+    expect(emptyError.code).toBe("task_targets_invalid");
+    expect(emptyError.message).toBe("Select at least one host group or Ungrouped for this task.");
+
+    const targetError = captureError(() => validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [{ stackId: "stack-a", services: [], excludeServices: [] }],
+      groupIds: ["group-a"],
+    }), { lookupStack }));
+    expect(targetError).toBeInstanceOf(ApiError);
+    if (!(targetError instanceof ApiError)) throw new Error("expected ApiError");
+    expect(targetError.status).toBe(422);
+    expect(targetError.code).toBe("task_targets_invalid");
+
+    const unknownError = captureError(() => validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: ["missing-group"],
+    }), { lookupStack }));
+    expect(unknownError).toBeInstanceOf(ApiError);
+    if (!(unknownError instanceof ApiError)) throw new Error("expected ApiError");
+    expect(unknownError.status).toBe(422);
+    expect(unknownError.code).toBe("group_target_unknown");
+
+    const boolError = captureError(() => validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: ["group-a"],
+      includeUngrouped: "yes",
+    }), { lookupStack }));
+    expect(boolError).toBeInstanceOf(ApiError);
+    if (!(boolError instanceof ApiError)) throw new Error("expected ApiError");
+    expect(boolError.status).toBe(422);
+
+    const downError = captureError(() => validateTaskInput(cronTask({
+      action: "down",
+      targetMode: "group",
+      targets: [],
+      groupIds: ["group-a"],
+    }), { lookupStack }));
+    expect(downError).toBeInstanceOf(ApiError);
+    if (!(downError instanceof ApiError)) throw new Error("expected ApiError");
+    expect(downError.status).toBe(422);
+    expect(downError.code).toBe("task_down_targets_invalid");
+  });
+
+  test("all and selected modes reject group selections", () => {
+    insertGroup("group-a");
+    expect(() => validateTaskInput(cronTask({
+      targetMode: "all",
+      targets: [],
+      groupIds: ["group-a"],
+    }), { lookupStack })).toThrow("All-stack tasks cannot select host groups.");
+    expect(() => validateTaskInput(cronTask({
+      targetMode: "all",
+      targets: [],
+      includeUngrouped: true,
+    }), { lookupStack })).toThrow("All-stack tasks cannot select host groups.");
+    expect(() => validateTaskInput(cronTask({
+      targetMode: "selected",
+      groupIds: ["group-a"],
+    }), { lookupStack })).toThrow("Selected tasks cannot select host groups.");
+
+    const allEmptyFields = validateTaskInput(cronTask({
+      targetMode: "all",
+      targets: [],
+      groupIds: [],
+      includeUngrouped: false,
+    }), { lookupStack });
+    expect(allEmptyFields.groupIds).toEqual([]);
+    expect(allEmptyFields.includeUngrouped).toBe(false);
+  });
+
   test("update options apply only to update tasks and grace stays in bounds", () => {
     const lifecycle = validateTaskInput(cronTask({
       action: "restart",
@@ -242,22 +438,82 @@ describe("task config validation", () => {
     expect(update.targets[0].stackId).toBe("cetus-worker");
   });
 
-  test("restricted keys cannot use all mode and must stay within selected targets", () => {
+  test("restricted keys cannot use all or group mode and must stay within selected targets", () => {
+    insertGroup("group-a");
+    const key = keyAccess(["host-local"]);
     expect(() => validateTaskInput(cronTask({
       targetMode: "all",
       targets: [],
     }), {
       lookupStack,
-      restrictions: { hostIds: ["host-local"], stackIds: [] },
+      access: key,
+    })).toThrow();
+
+    expect(() => validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: ["group-a"],
+    }), {
+      lookupStack,
+      access: key,
     })).toThrow();
 
     expect(() => validateTaskInput(cronTask({
       targets: [{ stackId: "stack-b", services: [], excludeServices: [] }],
     }), {
       lookupStack,
-      restrictions: { hostIds: ["host-local"], stackIds: [] },
+      access: key,
     })).toThrow();
 
+    expect(() => validateTaskInput(cronTask({
+      targets: [{ stackId: "stack-a", services: [], excludeServices: [] }],
+    }), {
+      lookupStack,
+      access: keyAccess(["host-local"], ["stack-b"]),
+    })).toThrow();
+
+    const allowed = validateTaskInput(cronTask({
+      targets: [{ stackId: "stack-a", services: [], excludeServices: [] }],
+    }), {
+      lookupStack,
+      access: key,
+    });
+    expect(allowed.targets[0].stackId).toBe("stack-a");
+  });
+
+  test("restricted users can use all and group modes but selected targets must be allowed", () => {
+    insertGroup("group-a");
+    const user = userAccess(["host-local"], ["stack-a"]);
+
+    const all = validateTaskInput(cronTask({
+      targetMode: "all",
+      targets: [],
+    }), { lookupStack, access: user });
+    expect(all.targetMode).toBe("all");
+
+    const group = validateTaskInput(cronTask({
+      targetMode: "group",
+      targets: [],
+      groupIds: ["group-a"],
+    }), { lookupStack, access: user });
+    expect(group.groupIds).toEqual(["group-a"]);
+
+    const allowed = validateTaskInput(cronTask({
+      targets: [{ stackId: "stack-a", services: [], excludeServices: [] }],
+    }), { lookupStack, access: user });
+    expect(allowed.targets[0].stackId).toBe("stack-a");
+
+    const error = captureError(() => validateTaskInput(cronTask({
+      targets: [{ stackId: "stack-b", services: [], excludeServices: [] }],
+    }), { lookupStack, access: user }));
+    expect(error).toBeInstanceOf(ApiError);
+    if (!(error instanceof ApiError)) throw new Error("expected ApiError");
+    expect(error.status).toBe(403);
+    expect(error.code).toBe("target_forbidden");
+    expect(error.message).toBe("This task is outside your access.");
+  });
+
+  test("legacy key restrictions remain accepted", () => {
     const allowed = validateTaskInput(cronTask({
       targets: [{ stackId: "stack-a", services: [], excludeServices: [] }],
     }), {

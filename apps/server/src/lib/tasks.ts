@@ -11,7 +11,7 @@ import type {
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { ApiError } from "./errors.ts";
-import { recordAudit } from "./security.ts";
+import { getActorAccess, getTaskOwnerAccess, recordAudit, type ActorAccess } from "./security.ts";
 import { getStackRow } from "./stacks.ts";
 import {
   isoOrNull,
@@ -21,8 +21,6 @@ import {
   taskUpdateOptionsFromRow,
   validateTaskInput,
   type NormalizedTaskInput,
-  type TaskKeyRestrictions,
-  type TaskStackRef,
 } from "./taskConfig.ts";
 import { readTaskMigrationReport } from "./taskMigration.ts";
 import { resolveTaskTargetsDetailed } from "./taskTargets.ts";
@@ -41,27 +39,14 @@ function parseIds(value: string): string[] {
   }
 }
 
-function actorRestrictions(actor: Actor): TaskKeyRestrictions {
-  if (actor.type !== "key") return { hostIds: [], stackIds: [] };
-  const row = db.select().from(schema.apiKey).where(eq(schema.apiKey.id, actor.keyId ?? actor.id)).get();
-  if (!row) return { hostIds: [], stackIds: [] };
-  try {
-    return {
-      hostIds: JSON.parse(row.hostIds) as string[],
-      stackIds: JSON.parse(row.stackIds) as string[],
-    };
-  } catch {
-    return { hostIds: [], stackIds: [] };
+function stackAllowedForAccess(stack: { id: string; hostId: string }, access: ActorAccess) {
+  if (!access.restricted) return true;
+  if (access.kind === "key") {
+    if (access.hostRestricted && !access.allowedHostIds.includes(stack.hostId)) return false;
+    if (access.stackRestricted && !access.allowedStackIds.includes(stack.id)) return false;
+    return true;
   }
-}
-
-function restricted(restrictions: TaskKeyRestrictions) {
-  return restrictions.hostIds.length > 0 || restrictions.stackIds.length > 0;
-}
-
-function stackAllowed(stack: TaskStackRef, restrictions: TaskKeyRestrictions) {
-  if (restrictions.hostIds.length > 0 && !restrictions.hostIds.includes(stack.hostId)) return false;
-  if (restrictions.stackIds.length > 0 && !restrictions.stackIds.includes(stack.id)) return false;
+  if (access.kind === "user") return access.allowedStackIds.includes(stack.id);
   return true;
 }
 
@@ -72,41 +57,70 @@ function taskTargetRows(taskId: string): TaskTargetRow[] {
     .all();
 }
 
-function taskTargetTask(row: TaskRow) {
+function taskGroupRows(taskId: string): string[] {
+  return db.select({ groupId: schema.taskGroup.groupId }).from(schema.taskGroup)
+    .where(eq(schema.taskGroup.taskId, taskId))
+    .orderBy(asc(schema.taskGroup.position))
+    .all()
+    .map((row) => row.groupId);
+}
+
+function taskTargetTask(row: TaskRow, groupIds = taskGroupRows(row.id)) {
   return {
     action: row.action,
     targetMode: row.targetMode,
     excludeStackIds: parseIds(row.excludeStackIds),
+    groupIds,
+    includeUngrouped: Boolean(row.includeUngrouped),
     updateOptions: taskUpdateOptionsFromRow(row),
   };
 }
 
+function ownerAccessForRow(row: TaskRow): ActorAccess {
+  return getTaskOwnerAccess(row.createdById);
+}
+
 function resolveTask(row: TaskRow) {
   const saved = savedTargetsFromRows(taskTargetRows(row.id));
+  const groupIds = taskGroupRows(row.id);
   return {
     saved,
-    ...resolveTaskTargetsDetailed(taskTargetTask(row), saved),
+    groupIds,
+    ...resolveTaskTargetsDetailed(taskTargetTask(row, groupIds), saved, ownerAccessForRow(row)),
   };
 }
 
-function taskVisible(row: TaskRow, restrictions: TaskKeyRestrictions): boolean {
-  if (!restricted(restrictions)) return true;
-  if (row.targetMode !== "selected") return false;
-  const targets = taskTargetRows(row.id);
-  if (targets.length === 0) return false;
-  return targets.every((target) => {
-    const stack = target.stackId ? getStackRow(target.stackId) : null;
-    return Boolean(stack && stackAllowed(stack, restrictions));
-  });
+function taskVisible(row: TaskRow, access: ActorAccess, actor: Actor): boolean {
+  if (!access.restricted) return true;
+  if (access.kind === "key") {
+    if (row.targetMode !== "selected") return false;
+    const targets = taskTargetRows(row.id);
+    if (targets.length === 0) return false;
+    return targets.every((target) => {
+      const stack = target.stackId ? getStackRow(target.stackId) : null;
+      return Boolean(stack && stackAllowedForAccess(stack, access));
+    });
+  }
+  if (access.kind === "user") {
+    if (row.createdById && row.createdById === actor.id) return true;
+    if (row.targetMode !== "selected") return false;
+    const targets = taskTargetRows(row.id);
+    if (targets.length === 0) return false;
+    return targets.every((target) => {
+      const stack = target.stackId ? getStackRow(target.stackId) : null;
+      return Boolean(stack && access.allowedStackIds.includes(stack.id));
+    });
+  }
+  return false;
 }
 
-function taskOrThrow(id: string, actor: Actor): { row: TaskRow; restrictions: TaskKeyRestrictions } {
+function taskOrThrow(id: string, actor: Actor): { row: TaskRow; access: ActorAccess } {
   const row = db.select().from(schema.task).where(eq(schema.task.id, id)).get();
-  const restrictions = actorRestrictions(actor);
-  if (!row || !taskVisible(row, restrictions)) {
+  const access = getActorAccess(actor);
+  if (!row || !taskVisible(row, access, actor)) {
     throw new ApiError(404, "task_not_found", "Task not found.");
   }
-  return { row, restrictions };
+  return { row, access };
 }
 
 function runningTaskRun(taskId: string) {
@@ -149,7 +163,12 @@ function assertOnceEnableAllowed(
   }
 }
 
-function writeTargets(tx: Pick<typeof db, "delete" | "insert">, taskId: string, targets: NormalizedTaskInput["targets"]) {
+function writeTargets(
+  tx: Pick<typeof db, "delete" | "insert">,
+  taskId: string,
+  targets: NormalizedTaskInput["targets"],
+  groupIds: string[],
+) {
   tx.delete(schema.taskTarget).where(eq(schema.taskTarget.taskId, taskId)).run();
   targets.forEach((target, position) => {
     tx.insert(schema.taskTarget).values({
@@ -159,6 +178,15 @@ function writeTargets(tx: Pick<typeof db, "delete" | "insert">, taskId: string, 
       stackName: target.stackName,
       services: JSON.stringify(target.services),
       excludeServices: JSON.stringify(target.excludeServices),
+      position,
+    }).run();
+  });
+  tx.delete(schema.taskGroup).where(eq(schema.taskGroup.taskId, taskId)).run();
+  groupIds.forEach((groupId, position) => {
+    tx.insert(schema.taskGroup).values({
+      id: crypto.randomUUID(),
+      taskId,
+      groupId,
       position,
     }).run();
   });
@@ -177,6 +205,7 @@ function insertTask(input: NormalizedTaskInput, actor: Actor) {
       enabled: input.enabled,
       targetMode: input.targetMode,
       excludeStackIds: JSON.stringify(input.excludeStackIds),
+      includeUngrouped: input.includeUngrouped,
       scheduleKind: input.schedule.kind,
       timezone: input.schedule.timezone,
       onceAt: input.schedule.onceAt ? new Date(input.schedule.onceAt) : null,
@@ -185,20 +214,11 @@ function insertTask(input: NormalizedTaskInput, actor: Actor) {
       updateOptions: JSON.stringify(input.updateOptions ?? {}),
       nextRunAt: nextRunAt ? new Date(nextRunAt) : null,
       createdBy: actor.name,
+      createdById: actor.type === "user" ? actor.id : null,
       createdAt: now,
       updatedAt: now,
     }).run();
-    input.targets.forEach((target, position) => {
-      tx.insert(schema.taskTarget).values({
-        id: crypto.randomUUID(),
-        taskId: id,
-        stackId: target.stackId,
-        stackName: target.stackName,
-        services: JSON.stringify(target.services),
-        excludeServices: JSON.stringify(target.excludeServices),
-        position,
-      }).run();
-    });
+    writeTargets(tx, id, input.targets, input.groupIds);
   });
   return id;
 }
@@ -207,13 +227,20 @@ function taskDetail(id: string): TaskDetail {
   const row = db.select().from(schema.task).where(eq(schema.task.id, id)).get();
   if (!row) throw new ApiError(404, "task_not_found", "Task not found.");
   const resolved = resolveTask(row);
-  return taskDetailFromRow(row, resolved.saved, resolved.targets, resolved.warnings, Boolean(runningTaskRun(id)));
+  return taskDetailFromRow(
+    row,
+    resolved.saved,
+    resolved.targets,
+    resolved.warnings,
+    Boolean(runningTaskRun(id)),
+    resolved.groupIds,
+  );
 }
 
 export function listTasks(actor: Actor): TaskListResponse {
-  const restrictions = actorRestrictions(actor);
+  const access = getActorAccess(actor);
   const rows = db.select().from(schema.task).orderBy(asc(schema.task.createdAt)).all()
-    .filter((row) => taskVisible(row, restrictions));
+    .filter((row) => taskVisible(row, access, actor));
   const running = runningTaskIds();
   const tasks = rows.map((row) => {
     const resolved = resolveTask(row);
@@ -221,7 +248,7 @@ export function listTasks(actor: Actor): TaskListResponse {
   });
   return {
     tasks,
-    migration: restricted(restrictions) ? null : readTaskMigrationReport(),
+    migration: access.restricted ? null : readTaskMigrationReport(),
   };
 }
 
@@ -258,8 +285,8 @@ function assertTaskVersion(input: unknown, row: TaskRow) {
 }
 
 export function createTask(input: unknown, actor: Actor, request?: Request): TaskDetail {
-  const restrictions = actorRestrictions(actor);
-  const normalized = validateTaskInput(input, { restrictions });
+  const access = getActorAccess(actor);
+  const normalized = validateTaskInput(input, { access });
   assertDownAcknowledged(input, normalized);
   assertOnceTimeInFuture(normalized);
   const id = insertTask(normalized, actor);
@@ -272,6 +299,8 @@ export function createTask(input: unknown, actor: Actor, request?: Request): Tas
       name: normalized.name,
       action: normalized.action,
       targetMode: normalized.targetMode,
+      groupCount: normalized.groupIds.length,
+      includeUngrouped: normalized.includeUngrouped,
       scheduleKind: normalized.schedule.kind,
       enabled: normalized.enabled,
     },
@@ -281,12 +310,12 @@ export function createTask(input: unknown, actor: Actor, request?: Request): Tas
 }
 
 export function updateTask(id: string, input: unknown, actor: Actor, request?: Request): TaskDetail {
-  const { row, restrictions } = taskOrThrow(id, actor);
+  const { row, access } = taskOrThrow(id, actor);
   assertTaskVersion(input, row);
   if (runningTaskRun(id)) {
     throw new ApiError(409, "task_running", "Wait for the running task to finish before editing it.");
   }
-  const normalized = validateTaskInput(input, { restrictions });
+  const normalized = validateTaskInput(input, { access });
   assertDownAcknowledged(input, normalized);
   assertOnceEnableAllowed(row, normalized.enabled, normalized.schedule.kind, normalized.schedule.onceAt);
   if (!row.completedAt) assertOnceTimeInFuture(normalized);
@@ -310,6 +339,7 @@ export function updateTask(id: string, input: unknown, actor: Actor, request?: R
       enabled: normalized.enabled,
       targetMode: normalized.targetMode,
       excludeStackIds: JSON.stringify(normalized.excludeStackIds),
+      includeUngrouped: normalized.includeUngrouped,
       scheduleKind: normalized.schedule.kind,
       timezone: normalized.schedule.timezone,
       onceAt: normalized.schedule.onceAt ? new Date(normalized.schedule.onceAt) : null,
@@ -320,7 +350,7 @@ export function updateTask(id: string, input: unknown, actor: Actor, request?: R
       completedAt,
       updatedAt: now,
     }).where(eq(schema.task.id, id)).run();
-    writeTargets(tx, id, normalized.targets);
+    writeTargets(tx, id, normalized.targets, normalized.groupIds);
   });
   recordAudit({
     actor,
@@ -331,6 +361,8 @@ export function updateTask(id: string, input: unknown, actor: Actor, request?: R
       name: normalized.name,
       action: normalized.action,
       targetMode: normalized.targetMode,
+      groupCount: normalized.groupIds.length,
+      includeUngrouped: normalized.includeUngrouped,
       scheduleKind: normalized.schedule.kind,
       enabled: normalized.enabled,
     },
@@ -412,13 +444,16 @@ export function runTaskNow(id: string, actor: Actor, request?: Request, confirm?
 }
 
 export function previewTask(input: unknown, actor: Actor): TaskPreview {
-  const normalized = validateTaskInput(input, { restrictions: actorRestrictions(actor) });
+  const access = getActorAccess(actor);
+  const normalized = validateTaskInput(input, { access });
   const resolution = resolveTaskTargetsDetailed({
     action: normalized.action,
     targetMode: normalized.targetMode,
     excludeStackIds: normalized.excludeStackIds,
+    groupIds: normalized.groupIds,
+    includeUngrouped: normalized.includeUngrouped,
     updateOptions: normalized.updateOptions,
-  }, normalized.targets);
+  }, normalized.targets, access);
   const nextRuns = nextTaskRuns(scheduleSourceFromInput(normalized), new Date(), 3);
   const warnings = [...resolution.warnings];
   if (!normalized.enabled) warnings.push("This task is disabled.");
@@ -430,7 +465,7 @@ export function previewTask(input: unknown, actor: Actor): TaskPreview {
 }
 
 export function listTaskRuns(id: string, actor: Actor, limit = 20): TaskRunView[] {
-  const { restrictions } = taskOrThrow(id, actor);
+  const { access } = taskOrThrow(id, actor);
   const capped = Math.max(1, Math.min(Math.floor(limit) || 20, 100));
   const runs = db.select().from(schema.taskRun)
     .where(eq(schema.taskRun.taskId, id))
@@ -442,9 +477,9 @@ export function listTaskRuns(id: string, actor: Actor, limit = 20): TaskRunView[
     .where(inArray(schema.taskRunTarget.runId, runs.map((run) => run.id)))
     .all()
     .filter((target) => {
-      if (!restricted(restrictions)) return true;
+      if (!access.restricted) return true;
       const stack = target.stackId ? getStackRow(target.stackId) : null;
-      return Boolean(stack && stackAllowed(stack, restrictions));
+      return Boolean(stack && stackAllowedForAccess(stack, access));
     });
   const byRun = new Map<string, typeof targets>();
   for (const target of targets) {
@@ -456,9 +491,9 @@ export function listTaskRuns(id: string, actor: Actor, limit = 20): TaskRunView[
 }
 
 export function listTasksForStack(actor: Actor, stackId: string): TaskSummary[] {
-  const restrictions = actorRestrictions(actor);
+  const access = getActorAccess(actor);
   const rows = db.select().from(schema.task).orderBy(asc(schema.task.createdAt)).all()
-    .filter((row) => taskVisible(row, restrictions));
+    .filter((row) => taskVisible(row, access, actor));
   const running = runningTaskIds();
   const tasks: TaskSummary[] = [];
   for (const row of rows) {

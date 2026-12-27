@@ -6,6 +6,10 @@ import type {
   BulkUpdateResult,
   DashboardData,
   FleetUpdateCheckSummary,
+  GroupActionResult,
+  HostGroupImpact,
+  HostGroupInput,
+  HostGroupSummary,
   HostInventory,
   HostSummary,
   LogSource,
@@ -20,6 +24,8 @@ import type {
   StackSummary,
   UpdateCheckResult,
   UpdateQueueView,
+  UserGrantSummary,
+  UserUiPreferences,
   WorkerUpdateBulkResult,
 } from "@shared/types";
 import type { TaskDetail, TaskInput, TaskListResponse, TaskPreview, TaskRunView } from "@shared/tasks";
@@ -91,7 +97,19 @@ export interface MeResponse {
   publicUrl: string;
   stacksDir: string;
   defaultPalette: PaletteId;
-  preferences: { palette: PaletteId | null };
+  preferences: { palette: PaletteId | null; ui: UserUiPreferences };
+}
+
+export type PreferencesInput =
+  | PaletteId
+  | null
+  | { palette?: PaletteId | null; ui?: Partial<UserUiPreferences> };
+
+export interface PreferencesResponse {
+  preference: PaletteId | null;
+  palette: PaletteId;
+  defaultPalette: PaletteId;
+  ui: UserUiPreferences;
 }
 
 export interface OidcSettings {
@@ -216,7 +234,16 @@ export interface UserSummary {
   email: string;
   role: string;
   createdAt: string;
+  grants: UserGrantSummary;
 }
+
+export interface UserGrantsInput {
+  hostIds?: string[];
+  stackIds?: string[];
+  groupIds?: string[];
+}
+
+export type HostGroupAction = "start" | "stop" | "restart" | "update";
 
 export interface InviteSummary {
   id: string;
@@ -260,19 +287,44 @@ export interface UserUpdateInput {
 
 export const api = {
   me: () => request<MeResponse>("/api/me"),
-  updatePreferences: (palette: PaletteId | null) =>
-    request<{ preference: PaletteId | null; palette: PaletteId; defaultPalette: PaletteId }>("/api/preferences", {
+  updatePreferences: (input: PreferencesInput) => {
+    const body = typeof input === "object" && input !== null ? input : { palette: input };
+    return request<PreferencesResponse>("/api/preferences", {
       method: "PUT",
-      body: JSON.stringify({ palette }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
   dashboard: () => request<DashboardData>("/api/dashboard"),
+  hostGroups: () => request<HostGroupSummary[]>("/api/host-groups"),
+  hostGroupImpact: (id: string) => request<HostGroupImpact>(`/api/host-groups/${encodeURIComponent(id)}/impact`),
+  createHostGroup: (body: HostGroupInput) =>
+    request<HostGroupSummary>("/api/host-groups", { method: "POST", body: JSON.stringify(body) }),
+  updateHostGroup: (id: string, body: Partial<HostGroupInput>) =>
+    request<HostGroupSummary>(`/api/host-groups/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteHostGroup: (id: string) =>
+    request<{ ok: true; impact: HostGroupImpact }>(`/api/host-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  reorderHostGroups: (ids: string[]) =>
+    request<HostGroupSummary[]>("/api/host-groups/order", { method: "PUT", body: JSON.stringify({ ids }) }),
+  actionHostGroup: (groupId: string, action: HostGroupAction) =>
+    request<GroupActionResult>(`/api/host-groups/${encodeURIComponent(groupId)}/actions`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
   hosts: () => request<HostSummary[]>("/api/hosts"),
   host: (id: string) => request<HostSummary>(`/api/hosts/${id}`),
+  assignHostGroup: (hostId: string, groupId: string | null) =>
+    request<HostSummary>(`/api/hosts/${encodeURIComponent(hostId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ groupId }),
+    }),
   logSources: () => request<LogSource[]>("/api/logs/sources"),
-  enrollHost: (name: string) =>
+  enrollHost: (name: string, groupId?: string | null) =>
     request<{ token: string; managerUrl: string; expiresAt: string }>("/api/hosts/enroll", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, ...(groupId ? { groupId } : {}) }),
     }),
   inventory: (id: string) => request<HostInventory>(`/api/hosts/${id}/inventory`),
   stacks: (query = "") => request<StackSummary[]>(`/api/stacks${query}`),
@@ -361,7 +413,7 @@ export const api = {
     return request<string>(`/api/audit/export?${query.toString()}`);
   },
   keys: () => request<ApiKeySummary[]>("/api/keys"),
-  createKey: (body: { name: string; scopes: string[]; hostIds?: string[]; stackIds?: string[]; expiresAt?: string }) =>
+  createKey: (body: { name: string; scopes: string[]; hostIds?: string[]; stackIds?: string[]; groupIds?: string[]; expiresAt?: string }) =>
     request<ApiKeyCreated>("/api/keys", { method: "POST", body: JSON.stringify(body) }),
   revokeKey: (id: string) => request<{ ok: boolean }>(`/api/keys/${id}`, { method: "DELETE" }),
   deleteKey: (id: string) => request<{ ok: boolean }>(`/api/keys/${id}/permanent`, { method: "DELETE" }),
@@ -371,6 +423,11 @@ export const api = {
     request<UserSummary>("/api/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, body: UserUpdateInput) =>
     request<UserSummary>(`/api/users/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  updateUserGrants: (id: string, body: UserGrantsInput) =>
+    request<UserSummary>(`/api/users/${encodeURIComponent(id)}/grants`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
   deleteUser: (id: string) =>
     request<{ ok: boolean }>(`/api/users/${id}`, { method: "DELETE" }),
   invites: () => request<InviteSummary[]>("/api/invites"),

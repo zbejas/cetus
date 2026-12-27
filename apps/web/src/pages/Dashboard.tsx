@@ -19,11 +19,21 @@ import {
   TriangleAlert,
   Zap,
 } from "lucide-react";
-import type { AuditEntry, DashboardData, HostSummary, StackSummary } from "@shared/types";
+import type { AuditEntry, DashboardData, HostGroupSummary, HostSummary, StackSummary } from "@shared/types";
 import type { TaskSummary } from "@shared/tasks";
-import { useApplyAllUpdates, useCheckAllUpdates, useDashboard, useMe, useScanStacks } from "../lib/queries";
+import {
+  useApplyAllUpdates,
+  useCheckAllUpdates,
+  useDashboard,
+  useMe,
+  useScanStacks,
+  useUiPreferences,
+  useUpdateUiPreferences,
+} from "../lib/queries";
 import { can, scopeReason } from "../lib/api";
 import { formatTaskDate } from "../lib/taskSchedule";
+import { GroupSectionHeader, groupInfo, UNGROUPED_GROUP_ID } from "../components/HostGroups";
+import type { GroupHeaderInfo } from "../components/HostGroups";
 import { FleetUpdateQueuePanel } from "../components/FleetUpdateQueuePanel";
 import { useToast } from "../components/Toast";
 import { StatusBadge, StatusDot } from "../components/Status";
@@ -42,6 +52,8 @@ export function DashboardPage() {
   const updateCheck = useCheckAllUpdates();
   const applyAll = useApplyAllUpdates();
   const me = useMe();
+  const uiPreferences = useUiPreferences();
+  const updateUiPreferences = useUpdateUiPreferences();
   const canWrite = can(me.data?.actor.scopes, "stacks:write");
   const canApply = can(me.data?.actor.scopes, "updates:apply");
   const canReadTasks = can(me.data?.actor.scopes, "tasks:read");
@@ -51,7 +63,26 @@ export function DashboardPage() {
   const navigate = useNavigate();
   const data = dashboard.data;
   const [refreshing, setRefreshing] = useState(false);
+  const [collapsedOverview, setCollapsedOverview] = useState<Set<string>>(
+    () => new Set(uiPreferences.collapsedOverviewGroups),
+  );
   const handlingNewStack = useRef(false);
+
+  useEffect(() => {
+    const incoming = uiPreferences.collapsedOverviewGroups;
+    setCollapsedOverview((current) => {
+      if (current.size === incoming.length && incoming.every((id) => current.has(id))) return current;
+      return new Set(incoming);
+    });
+  }, [uiPreferences.collapsedOverviewGroups]);
+
+  function toggleOverviewGroup(groupId: string) {
+    const next = new Set(collapsedOverview);
+    if (next.has(groupId)) next.delete(groupId);
+    else next.add(groupId);
+    setCollapsedOverview(next);
+    updateUiPreferences.mutate({ collapsedOverviewGroups: Array.from(next) });
+  }
 
   async function refreshDashboard() {
     if (refreshing) return;
@@ -190,6 +221,7 @@ export function DashboardPage() {
 
   const totals = data.totals;
   const hosts = data.hosts;
+  const hostGroups = data.hostGroups ?? [];
   const notOnline = totals.hosts - totals.hostsOnline;
   const offlineHosts = hosts.filter((host) => host.status === "offline").length;
   const degradedHosts = hosts.filter((host) => host.status === "degraded").length;
@@ -332,8 +364,20 @@ export function DashboardPage() {
 
       <div className="dashboard-grid">
         <div className="dashboard-column">
-          <FleetHealthPanel hosts={hosts} />
-          <RecentStacksPanel stacks={data.recentStacks} onCreate={openNewStack} canWrite={canWrite} />
+          <FleetHealthPanel
+            hosts={hosts}
+            hostGroups={hostGroups}
+            collapsedGroups={collapsedOverview}
+            onToggleCollapse={toggleOverviewGroup}
+          />
+          <RecentStacksPanel
+            stacks={data.recentStacks}
+            hostGroups={hostGroups}
+            collapsedGroups={collapsedOverview}
+            onToggleCollapse={toggleOverviewGroup}
+            onCreate={openNewStack}
+            canWrite={canWrite}
+          />
         </div>
         <div className="dashboard-column">
           <UpdateQueuePanel
@@ -424,7 +468,79 @@ function Metric({
   );
 }
 
-function FleetHealthPanel({ hosts }: { hosts: HostSummary[] }) {
+function buildGroupOrder(
+  hostGroups: HostGroupSummary[],
+  fallbackGroups: Array<{
+    groupId: string | null;
+    groupName: string | null;
+    groupColor: string | null;
+  }>,
+) {
+  const order: string[] = [];
+  const infoById = new Map<string, GroupHeaderInfo>();
+  const summaryById = new Map<string, HostGroupSummary>();
+  hostGroups.forEach((group) => {
+    order.push(group.id);
+    infoById.set(group.id, { id: group.id, name: group.name, color: group.color });
+    summaryById.set(group.id, group);
+  });
+  fallbackGroups.forEach((item) => {
+    if (!item.groupId || infoById.has(item.groupId)) return;
+    order.push(item.groupId);
+    infoById.set(item.groupId, groupInfo(item.groupId, item.groupName, item.groupColor));
+  });
+  if (!order.includes(UNGROUPED_GROUP_ID)) order.push(UNGROUPED_GROUP_ID);
+  infoById.set(UNGROUPED_GROUP_ID, groupInfo(null, null, null));
+  return { order, infoById, summaryById };
+}
+
+interface FleetGroupSection {
+  info: GroupHeaderInfo;
+  hosts: HostSummary[];
+  online: number;
+  hostCount: number;
+  stackCount: number;
+}
+
+function FleetHealthPanel({
+  hosts,
+  hostGroups,
+  collapsedGroups,
+  onToggleCollapse,
+}: {
+  hosts: HostSummary[];
+  hostGroups: HostGroupSummary[];
+  collapsedGroups: Set<string>;
+  onToggleCollapse: (groupId: string) => void;
+}) {
+  const grouped = hostGroups.length > 0 && hosts.length > 0;
+  const sections = useMemo(() => {
+    if (!grouped) return [];
+    const { order, infoById, summaryById } = buildGroupOrder(hostGroups, hosts);
+    const hostsByGroup = new Map<string, HostSummary[]>();
+    hosts.forEach((host) => {
+      const key = host.groupId ?? UNGROUPED_GROUP_ID;
+      const list = hostsByGroup.get(key);
+      if (list) list.push(host);
+      else hostsByGroup.set(key, [host]);
+    });
+    const result: FleetGroupSection[] = [];
+    order.forEach((id) => {
+      const groupHosts = hostsByGroup.get(id);
+      if (!groupHosts || groupHosts.length === 0) return;
+      const summary = summaryById.get(id) ?? null;
+      const online = groupHosts.filter((host) => host.status === "online").length;
+      result.push({
+        info: infoById.get(id) ?? groupInfo(id, null, null),
+        hosts: groupHosts,
+        online,
+        hostCount: summary?.hostCount ?? groupHosts.length,
+        stackCount: summary?.stackCount ?? groupHosts.reduce((sum, host) => sum + host.stackCount, 0),
+      });
+    });
+    return result;
+  }, [grouped, hostGroups, hosts]);
+
   return (
     <section className="panel">
       <div className="panel-header">
@@ -441,8 +557,36 @@ function FleetHealthPanel({ hosts }: { hosts: HostSummary[] }) {
           title="No hosts enrolled"
           description="Connect a Docker host before creating stacks. The local host is registered automatically when the engine is reachable."
         />
-      ) : (
+      ) : !grouped ? (
         hosts.map((host, index) => <HostRow key={host.id} host={host} first={index === 0} />)
+      ) : (
+        sections.map((section, sectionIndex) => {
+          const collapsed = collapsedGroups.has(section.info.id);
+          return (
+            <div
+              key={section.info.id}
+              className="dashboard-group-section"
+              style={{ borderTop: sectionIndex === 0 ? undefined : "1px solid var(--border)" }}
+            >
+              <div
+                className="dashboard-group-header"
+                style={{ borderBottom: collapsed ? undefined : "1px solid var(--border)" }}
+              >
+                <GroupSectionHeader
+                  group={section.info}
+                  summary={`${section.online}/${section.hosts.length} online`}
+                  collapsed={collapsed}
+                  onToggleCollapse={() => onToggleCollapse(section.info.id)}
+                  hostCount={section.hostCount}
+                  stackCount={section.stackCount}
+                />
+              </div>
+              {collapsed ? null : section.hosts.map((host, index) => (
+                <HostRow key={host.id} host={host} first={index === 0} />
+              ))}
+            </div>
+          );
+        })
       )}
     </section>
   );
@@ -551,7 +695,105 @@ function ResourceMeter({ label, value, percent }: { label: string; value: string
   );
 }
 
-function RecentStacksPanel({ stacks, onCreate, canWrite }: { stacks: StackSummary[]; onCreate: () => void; canWrite: boolean }) {
+interface RecentGroupSection {
+  info: GroupHeaderInfo;
+  stacks: StackSummary[];
+  hostCount: number;
+  stackCount: number;
+}
+
+function RecentStackLink({ stack, first }: { stack: StackSummary; first: boolean }) {
+  return (
+    <Link
+      to="/stacks/$stackId"
+      params={{ stackId: stack.id }}
+      className="command-item"
+      style={{ padding: "10px 16px", borderRadius: 0, borderTop: first ? undefined : "1px solid var(--border)" }}
+    >
+      <div className="stack-avatar" style={{ width: 30, height: 30 }}>
+        <Layers size={14} />
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <strong
+            style={{
+              color: "var(--text)",
+              fontSize: 12.5,
+              fontWeight: 600,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {stack.displayName}
+          </strong>
+          {stack.updateAvailable ? (
+            <span className="badge badge-info" style={{ minHeight: 18, padding: "0 6px", fontSize: 9.5 }}>
+              Update
+            </span>
+          ) : null}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 3 }}>
+          <span className="chip" style={{ height: 19, padding: "0 6px", fontSize: 10 }}>
+            <Server size={9} /> {stack.hostName}
+          </span>
+          <span style={{ color: "var(--muted)", fontSize: 10.5 }}>
+            {stack.runningCount}/{stack.serviceCount} services
+          </span>
+          <span style={{ color: "var(--muted-2)", fontSize: 10 }}>·</span>
+          <span style={{ color: "var(--muted)", fontSize: 10.5 }} title={formatDate(stack.updatedAt)}>
+            {relativeTime(stack.updatedAt)}
+          </span>
+        </div>
+      </div>
+      <StatusBadge status={stack.status} />
+      <ChevronRight size={14} className="hidden sm:block" style={{ color: "var(--muted-2)", flex: "none" }} />
+    </Link>
+  );
+}
+
+function RecentStacksPanel({
+  stacks,
+  hostGroups,
+  collapsedGroups,
+  onToggleCollapse,
+  onCreate,
+  canWrite,
+}: {
+  stacks: StackSummary[];
+  hostGroups: HostGroupSummary[];
+  collapsedGroups: Set<string>;
+  onToggleCollapse: (groupId: string) => void;
+  onCreate: () => void;
+  canWrite: boolean;
+}) {
+  const grouped = hostGroups.length > 0 && stacks.length > 0;
+  const sections = useMemo(() => {
+    if (!grouped) return [];
+    const { order, infoById, summaryById } = buildGroupOrder(hostGroups, stacks);
+    const stacksByGroup = new Map<string, StackSummary[]>();
+    stacks.forEach((stack) => {
+      const key = stack.groupId ?? UNGROUPED_GROUP_ID;
+      const list = stacksByGroup.get(key);
+      if (list) list.push(stack);
+      else stacksByGroup.set(key, [stack]);
+    });
+    const result: RecentGroupSection[] = [];
+    order.forEach((id) => {
+      const groupStacks = stacksByGroup.get(id);
+      if (!groupStacks || groupStacks.length === 0) return;
+      const summary = summaryById.get(id) ?? null;
+      const hostIds = new Set(groupStacks.map((stack) => stack.hostId));
+      result.push({
+        info: infoById.get(id) ?? groupInfo(id, null, null),
+        stacks: groupStacks,
+        hostCount: summary?.hostCount ?? hostIds.size,
+        stackCount: summary?.stackCount ?? groupStacks.length,
+      });
+    });
+    return result;
+  }, [grouped, hostGroups, stacks]);
+
   return (
     <section className="panel">
       <div className="panel-header">
@@ -583,55 +825,39 @@ function RecentStacksPanel({ stacks, onCreate, canWrite }: { stacks: StackSummar
             </Button>
           }
         />
-      ) : (
+      ) : !grouped ? (
         stacks.map((stack, index) => (
-          <Link
-            key={stack.id}
-            to="/stacks/$stackId"
-            params={{ stackId: stack.id }}
-            className="command-item"
-            style={{ padding: "10px 16px", borderRadius: 0, borderTop: index === 0 ? undefined : "1px solid var(--border)" }}
-          >
-            <div className="stack-avatar" style={{ width: 30, height: 30 }}>
-              <Layers size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                <strong
-                  style={{
-                    color: "var(--text)",
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {stack.displayName}
-                </strong>
-                {stack.updateAvailable ? (
-                  <span className="badge badge-info" style={{ minHeight: 18, padding: "0 6px", fontSize: 9.5 }}>
-                    Update
-                  </span>
-                ) : null}
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 3 }}>
-                <span className="chip" style={{ height: 19, padding: "0 6px", fontSize: 10 }}>
-                  <Server size={9} /> {stack.hostName}
-                </span>
-                <span style={{ color: "var(--muted)", fontSize: 10.5 }}>
-                  {stack.runningCount}/{stack.serviceCount} services
-                </span>
-                <span style={{ color: "var(--muted-2)", fontSize: 10 }}>·</span>
-                <span style={{ color: "var(--muted)", fontSize: 10.5 }} title={formatDate(stack.updatedAt)}>
-                  {relativeTime(stack.updatedAt)}
-                </span>
-              </div>
-            </div>
-            <StatusBadge status={stack.status} />
-            <ChevronRight size={14} className="hidden sm:block" style={{ color: "var(--muted-2)", flex: "none" }} />
-          </Link>
+          <RecentStackLink key={stack.id} stack={stack} first={index === 0} />
         ))
+      ) : (
+        sections.map((section, sectionIndex) => {
+          const collapsed = collapsedGroups.has(section.info.id);
+          return (
+            <div
+              key={section.info.id}
+              className="dashboard-group-section"
+              style={{ borderTop: sectionIndex === 0 ? undefined : "1px solid var(--border)" }}
+            >
+              <div
+                className="dashboard-group-header dashboard-group-header-compact"
+                style={{ borderBottom: collapsed ? undefined : "1px solid var(--border)" }}
+              >
+                <GroupSectionHeader
+                  group={section.info}
+                  summary={`${section.stacks.length} recent`}
+                  collapsed={collapsed}
+                  onToggleCollapse={() => onToggleCollapse(section.info.id)}
+                  showActions={false}
+                  hostCount={section.hostCount}
+                  stackCount={section.stackCount}
+                />
+              </div>
+              {collapsed ? null : section.stacks.map((stack, index) => (
+                <RecentStackLink key={stack.id} stack={stack} first={index === 0} />
+              ))}
+            </div>
+          );
+        })
       )}
     </section>
   );

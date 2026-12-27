@@ -134,12 +134,24 @@ function targetSummary(task: TaskSummary) {
     const excluded = task.excludeCount > 0 ? ` · ${task.excludeCount} excluded` : "";
     return `All stacks (${task.targetCount})${excluded}`;
   }
+  if (task.targetMode === "group") {
+    const excluded = task.excludeCount > 0 ? ` · ${task.excludeCount} excluded` : "";
+    return `Host groups (${task.targetCount})${excluded}`;
+  }
   const names = task.targetPreview.slice(0, 3).join(", ");
   const more = task.targetCount > 3 ? ` +${task.targetCount - 3}` : "";
   return `${task.targetCount} selected${names ? ` · ${names}${more}` : ""}`;
 }
 
 function targetNameList(task: TaskSummary) {
+  if (task.targetMode === "group") {
+    if (task.targetPreview.length > 0) {
+      const names = task.targetPreview.slice(0, 3).join(", ");
+      const more = task.targetCount > 3 ? ` +${task.targetCount - 3} more` : "";
+      return `${names}${more} from host groups`;
+    }
+    return `${task.targetCount} stack${task.targetCount === 1 ? "" : "s"} in host groups`;
+  }
   if (task.targetPreview.length > 0) {
     const names = task.targetPreview.slice(0, 3).join(", ");
     const more = task.targetCount > 3 ? ` +${task.targetCount - 3} more` : "";

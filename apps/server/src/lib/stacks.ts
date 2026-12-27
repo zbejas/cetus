@@ -23,7 +23,7 @@ import type {
   StackSummary,
 } from "@shared/types.ts";
 import { getStats, invalidateContainerCache, listContainers } from "./docker.ts";
-import { LOCAL_HOST_ID, ensureLocalHost, getHostRow, hostRowToSummary } from "./hosts.ts";
+import { LOCAL_HOST_ID, ensureLocalHost, getHostRow, hostGroupFields, hostRowToSummary } from "./hosts.ts";
 import {
   getRemoteStack,
   requestWorkerComposeWrite,
@@ -264,6 +264,7 @@ export function buildStackSummary(row: StackRow, host: HostRow, services?: Servi
     hostId: row.hostId,
     hostName: host.name,
     hostKind: host.kind,
+    ...hostGroupFields(host.groupId),
     name: row.name,
     displayName: row.displayName || metadata.displayName || row.name,
     description: row.description || metadata.description || "",

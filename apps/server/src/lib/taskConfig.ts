@@ -18,6 +18,8 @@ import * as schema from "../db/schema.ts";
 import { isValidCron } from "./cron.ts";
 import { ApiError } from "./errors.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import { validateGroupIds } from "./hostGroups.ts";
+import type { ActorAccess } from "./security.ts";
 import { getStackRow } from "./stacks.ts";
 import { isCetusLifecycleTarget } from "./selfInfo.ts";
 
@@ -26,7 +28,7 @@ type TaskRow = typeof schema.task.$inferSelect;
 const SERVER_TIMEZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 const TASK_RUN_STATUSES: TaskRunStatus[] = ["running", "success", "partial", "failed", "skipped", "missed", "interrupted"];
 const TASK_SCHEDULE_KINDS: TaskScheduleKind[] = ["once", "interval", "cron"];
-const TASK_TARGET_MODES: TaskTargetMode[] = ["all", "selected"];
+const TASK_TARGET_MODES: TaskTargetMode[] = ["all", "selected", "group"];
 
 export interface TaskKeyRestrictions {
   hostIds: string[];
@@ -56,12 +58,15 @@ export interface NormalizedTaskInput {
   targetMode: TaskTargetMode;
   targets: NormalizedTaskTarget[];
   excludeStackIds: string[];
+  groupIds: string[];
+  includeUngrouped: boolean;
   schedule: TaskSchedule;
   updateOptions: TaskUpdateOptions | null;
 }
 
 export interface TaskValidationOptions {
-  restrictions?: TaskKeyRestrictions;
+  access?: ActorAccess;
+  restrictions?: TaskKeyRestrictions | ActorAccess;
   lookupStack?: (id: string) => TaskStackRef | null;
 }
 
@@ -192,13 +197,37 @@ function normalizeUpdateOptions(raw: unknown, action: TaskAction): TaskUpdateOpt
   return options;
 }
 
-function restricted(restrictions: TaskKeyRestrictions | undefined) {
-  return Boolean(restrictions && (restrictions.hostIds.length > 0 || restrictions.stackIds.length > 0));
+function normalizeAccess(options: TaskValidationOptions): ActorAccess | undefined {
+  if (options.access) return options.access;
+  const restrictions = options.restrictions;
+  if (!restrictions) return undefined;
+  if ("kind" in restrictions) return restrictions;
+  const hostIds = Array.isArray(restrictions.hostIds) ? restrictions.hostIds : [];
+  const stackIds = Array.isArray(restrictions.stackIds) ? restrictions.stackIds : [];
+  const hostRestricted = hostIds.length > 0;
+  const stackRestricted = stackIds.length > 0;
+  return {
+    kind: "key",
+    restricted: hostRestricted || stackRestricted,
+    hostRestricted,
+    stackRestricted,
+    allowedHostIds: hostIds,
+    allowedStackIds: stackIds,
+  };
 }
 
-function stackAllowed(stack: TaskStackRef, restrictions: TaskKeyRestrictions) {
-  if (restrictions.hostIds.length > 0 && !restrictions.hostIds.includes(stack.hostId)) return false;
-  if (restrictions.stackIds.length > 0 && !restrictions.stackIds.includes(stack.id)) return false;
+function isRestrictedKey(access: ActorAccess | undefined) {
+  return Boolean(access && access.kind === "key" && access.restricted);
+}
+
+function stackAllowedForAccess(stack: { id: string; hostId: string }, access: ActorAccess) {
+  if (!access.restricted) return true;
+  if (access.kind === "key") {
+    if (access.hostRestricted && !access.allowedHostIds.includes(stack.hostId)) return false;
+    if (access.stackRestricted && !access.allowedStackIds.includes(stack.id)) return false;
+    return true;
+  }
+  if (access.kind === "user") return access.allowedStackIds.includes(stack.id);
   return true;
 }
 
@@ -206,9 +235,17 @@ function isLifecycleAction(action: TaskAction) {
   return action === "start" || action === "stop" || action === "restart" || action === "down";
 }
 
+function hasGroupSelection(input: Record<string, unknown>) {
+  const rawGroupIds = input.groupIds;
+  if (Array.isArray(rawGroupIds)) return rawGroupIds.length > 0;
+  if (rawGroupIds !== undefined && rawGroupIds !== null && rawGroupIds !== "") return true;
+  return input.includeUngrouped === true;
+}
+
 export function validateTaskInput(input: unknown, options: TaskValidationOptions = {}): NormalizedTaskInput {
   if (!isRecord(input)) fail("task_invalid", "Task body must be a JSON object.");
   const lookupStack = options.lookupStack ?? ((id: string) => getStackRow(id));
+  const access = normalizeAccess(options);
 
   const name = text(input.name);
   if (!name) fail("task_name_invalid", "Task name is required.");
@@ -229,14 +266,20 @@ export function validateTaskInput(input: unknown, options: TaskValidationOptions
   if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
     fail("task_enabled_invalid", "Enabled must be true or false.");
   }
+  if (input.includeUngrouped !== undefined && typeof input.includeUngrouped !== "boolean") {
+    fail("task_targets_invalid", "Include ungrouped must be true or false.");
+  }
 
   const targetMode = String(input.targetMode ?? "") as TaskTargetMode;
   if (!TASK_TARGET_MODES.includes(targetMode)) {
-    fail("task_target_mode_invalid", "Target mode must be all or selected.");
+    fail("task_target_mode_invalid", "Target mode must be all, selected, or group.");
   }
 
   const rawTargets = input.targets === undefined || input.targets === null ? [] : input.targets;
   if (!Array.isArray(rawTargets)) fail("task_targets_invalid", "Targets must be a list.");
+  if (targetMode === "group" && rawTargets.length > 0) {
+    fail("task_targets_invalid", "Group tasks cannot list individual targets.");
+  }
   const targets: NormalizedTaskTarget[] = [];
   const seenStacks = new Set<string>();
   for (const rawTarget of rawTargets) {
@@ -266,20 +309,45 @@ export function validateTaskInput(input: unknown, options: TaskValidationOptions
     });
   }
 
-  if (targetMode === "all") {
-    if (targets.length > 0) fail("task_targets_invalid", "All-stack tasks cannot list individual targets.");
-    if (restricted(options.restrictions)) {
-      throw new ApiError(403, "target_forbidden", "A host- or stack-restricted key cannot create or see all-stack tasks.");
+  let groupIds: string[] = [];
+  let includeUngrouped = false;
+  if (targetMode === "group") {
+    if (action === "down") {
+      fail("task_down_targets_invalid", "Down tasks must target specific stacks.");
     }
-  } else if (targets.length === 0) {
-    fail("task_targets_invalid", "Select at least one stack for this task.");
-  }
-
-  if (targetMode === "selected" && options.restrictions && restricted(options.restrictions)) {
-    for (const target of targets) {
-      const stack = lookupStack(target.stackId);
-      if (!stack || !stackAllowed(stack, options.restrictions)) {
-        throw new ApiError(403, "target_forbidden", "This key is restricted to other hosts or stacks.");
+    groupIds = validateGroupIds(input.groupIds, "group_target_unknown");
+    includeUngrouped = input.includeUngrouped === true;
+    if (groupIds.length === 0 && !includeUngrouped) {
+      fail("task_targets_invalid", "Select at least one host group or Ungrouped for this task.");
+    }
+    if (isRestrictedKey(access)) {
+      throw new ApiError(403, "target_forbidden", "A host- or stack-restricted key cannot create or see all-stack or group tasks.");
+    }
+  } else if (targetMode === "all") {
+    if (targets.length > 0) fail("task_targets_invalid", "All-stack tasks cannot list individual targets.");
+    if (hasGroupSelection(input)) {
+      fail("task_targets_invalid", "All-stack tasks cannot select host groups.");
+    }
+    if (isRestrictedKey(access)) {
+      throw new ApiError(403, "target_forbidden", "A host- or stack-restricted key cannot create or see all-stack or group tasks.");
+    }
+  } else {
+    if (targets.length === 0) {
+      fail("task_targets_invalid", "Select at least one stack for this task.");
+    }
+    if (hasGroupSelection(input)) {
+      fail("task_targets_invalid", "Selected tasks cannot select host groups.");
+    }
+    if (access && access.restricted) {
+      for (const target of targets) {
+        const stack = lookupStack(target.stackId);
+        if (!stack || !stackAllowedForAccess(stack, access)) {
+          throw new ApiError(
+            403,
+            "target_forbidden",
+            access.kind === "key" ? "This key is restricted to other hosts or stacks." : "This task is outside your access.",
+          );
+        }
       }
     }
   }
@@ -297,7 +365,7 @@ export function validateTaskInput(input: unknown, options: TaskValidationOptions
   if (input.excludeStackIds !== undefined && input.excludeStackIds !== null && !Array.isArray(input.excludeStackIds)) {
     fail("task_exclude_invalid", "Excluded stacks must be a list.");
   }
-  const excludeStackIds = targetMode === "all" ? normalizeIdList(input.excludeStackIds) : [];
+  const excludeStackIds = targetMode === "selected" ? [] : normalizeIdList(input.excludeStackIds);
   const updateOptions = normalizeUpdateOptions(input.updateOptions, action);
 
   return {
@@ -308,6 +376,8 @@ export function validateTaskInput(input: unknown, options: TaskValidationOptions
     targetMode,
     targets,
     excludeStackIds,
+    groupIds,
+    includeUngrouped,
     schedule,
     updateOptions,
   };
@@ -353,6 +423,13 @@ export function savedTargetsFromRows(rows: Array<typeof schema.taskTarget.$infer
     }));
 }
 
+export function savedGroupIdsFromRows(rows: Array<typeof schema.taskGroup.$inferSelect>): string[] {
+  return rows
+    .slice()
+    .sort((a, b) => a.position - b.position)
+    .map((row) => row.groupId);
+}
+
 function lastStatus(value: string | null): TaskRunStatus | null {
   return value && TASK_RUN_STATUSES.includes(value as TaskRunStatus) ? value as TaskRunStatus : null;
 }
@@ -396,6 +473,7 @@ export function taskDetailFromRow(
   resolvedTargets: TaskDetail["resolvedTargets"],
   warnings: string[],
   running = false,
+  groupIds: string[] = [],
 ): TaskDetail {
   return {
     ...taskSummaryFromRow(row, resolvedTargets, running),
@@ -406,6 +484,8 @@ export function taskDetailFromRow(
       excludeServices: target.excludeServices,
     } satisfies TaskTargetInput)),
     excludeStackIds: parseStringArray(row.excludeStackIds),
+    groupIds,
+    includeUngrouped: Boolean(row.includeUngrouped),
     updateOptions: taskUpdateOptionsFromRow(row),
     resolvedTargets,
     warnings,

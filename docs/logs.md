@@ -15,6 +15,7 @@ Cetus logs are a clean-room take on the log-viewer category, with Dozzle as the 
 - Keeps a 5,000-line ring buffer per pane. Logs are not written to disk by the viewer.
 - Clicking a container replaces the default pane. Hover a container row and use the new-panel button to add another pane. Close panes from the pane header.
 - Reconnects a live stream automatically after a network error or clean server close, preserving the lines already on screen.
+- Search or jump palette matches containers by name, names, image, service, stack, host, group, or id and opens the matching Logs deep link.
 
 ## Where it appears
 
@@ -24,9 +25,9 @@ Cetus logs are a clean-room take on the log-viewer category, with Dozzle as the 
 | Stack detail | All-service stream or a single service container, with a link to the full workspace |
 | Host detail | A container log dialog with a link to the full workspace |
 | Dashboard | "Open logs" quick action |
-| Command palette | "Logs" navigation entry |
+| Command palette | "Logs" navigation entry plus lazy container search; Enter opens `/logs?container=<id>&host=<hostId>` |
 
-Deep links use `/logs?container=<container-id>&host=<host-id>`. The page accepts short Docker IDs and promotes them to the full ID in the URL.
+Deep links use `/logs?container=<container-id>&host=<host-id>`. The page accepts short Docker IDs and promotes them to the full ID in the URL. Container results in the Search or jump palette are capped at 8 and come from `/api/logs/sources`, so they respect the signed-in actor's key targets and user grants. See [Host groups](host-groups.md#command-palette-container-search) for the palette behavior.
 
 ## Streaming path
 
@@ -38,7 +39,7 @@ Deep links use `/logs?container=<container-id>&host=<host-id>`. The page accepts
 | Worker stack, all services | Manager sends `stack.logs.start`; the worker follows `docker compose logs` and streams `stack.logs.chunk` messages until `stack.logs.end` or the manager sends `stack.logs.stop` |
 | Worker stack, one service | Live container stream for that service |
 
-`GET /api/logs/sources` returns the flattened container list with host, stack, service, state, and image. `logs:read` is required. API-key host and stack targets are enforced on the source list and on every stream.
+`GET /api/logs/sources` returns the flattened container list with host, group, stack, service, state, and image fields. `logs:read` is required. Key host/group/stack targets and user grants are enforced on the source list and on every stream.
 
 ## Deliberate limits
 
@@ -51,5 +52,7 @@ Deep links use `/logs?container=<container-id>&host=<host-id>`. The page accepts
 
 ## Related docs
 
+- [Host groups](host-groups.md) - group fields, command palette container search, access filtering
 - [Worker mode](worker.md)
 - [Decision log](decisions.md)
+- [Docs index](README.md)

@@ -49,18 +49,24 @@ Schedules are not settings. A legacy `settings.autoUpdate` row may remain after 
 
 ## Users and access
 
-User provisioning is handled at `/settings` on the Access tab by an admin with `users:write`. The page can:
+User provisioning is handled at `/settings` on the Users & invites tab by an admin with `users:write`. The page can:
 
 - Create an account with a name, email, role, and temporary password.
 - Create a one-time invite link. Cetus stores only a SHA-256 hash of the invite token; the link is shown once and expires after seven days. It opens at `/invite/:token`, where the invitee sets a name and password. No email service is required, so the admin copies the link into chat or email.
 - Change a user's name and role, reset a password, and remove an account.
 - Revoke a pending invite.
+- Grant a non-admin account access to selected hosts, host groups, and stacks. The Users & invites list shows Full fleet or Limited with a grant summary; the edit dialog includes a grant picker.
+
+Grants are a union allow-list stored per user in `user_grant`. No grant row or three empty lists means full fleet access. Any host, group, or stack grant restricts the user to the union of explicit hosts, hosts currently in granted groups, explicit stacks, and every stack on an allowed host. Group membership resolves live. Admin accounts bypass grants and the edit dialog locks the grant controls for admins.
+
+Grant changes apply to host and stack lists, actions, group actions, log sources and streams, dashboard data, audit visibility, operations, the update queue, and tasks. Task runs resolve with the creator's live grants; a missing creator resolves no targets. Changing grants requires `grants:write`, which only the admin role includes. See [Host groups](host-groups.md) for the complete access model.
 
 The API enforces the same rules:
 
 | Method | Path | Scope | Behavior |
 |---|---|---|---|
-| `GET` | `/api/users` | `users:read` | List accounts |
+| `GET` | `/api/users` | `users:read` | List accounts with a `grants` summary |
+| `PUT` | `/api/users/:id/grants` | `grants:write` | Replace grants with `hostIds`, `stackIds`, and `groupIds`; all empty restores full fleet access |
 | `POST` | `/api/users` | `users:write` | Create an account with a password |
 | `PATCH` | `/api/users/:id` | `users:write` | Update name, role, or password |
 | `DELETE` | `/api/users/:id` | `users:write` | Remove an account |
@@ -70,7 +76,15 @@ The API enforces the same rules:
 | `GET` | `/api/invites/:token` | public | Validate an invite |
 | `POST` | `/api/invites/:token/accept` | public | Create the invited account |
 
-Cetus refuses to remove the last admin or let an admin remove their own account. Admins cannot change their own role from the Access tab; another admin must do it. Resetting another user's password signs out their active sessions.
+Grant validation returns `404 user_not_found`, `422 grant_host_invalid`, `422 grant_stack_invalid`, `422 grant_host_unknown`, `422 grant_stack_unknown`, or `422 group_unknown`. Saving grants writes audit `user.grants`.
+
+Cetus refuses to remove the last admin or let an admin remove their own account. Admins cannot change their own role from the Users & invites tab; another admin must do it. Resetting another user's password signs out their active sessions.
+
+## API keys
+
+The API keys tab creates, lists, revokes, and deletes keys. A new key picks scopes and optional targets: comma-separated host ids and stack ids plus a host group checkbox list. Leaving every target blank allows every target.
+
+Host group targets are stored in `api_key.group_ids` and returned as `groupIds`. On each request they expand live to the hosts currently in those groups and union with explicit `hostIds`; `stackIds` remains a separate AND restriction when present. Moving a host between groups changes key access immediately without editing the key. Unknown group ids return `422 group_unknown`. Key creation audit metadata includes `groupIds`. See [API and MCP](api.md) for the `/api/keys` routes and [Host groups](host-groups.md) for the target model.
 
 ## Image updates
 
@@ -80,31 +94,51 @@ Registry credentials are the update-related settings that remain in this page. T
 
 ## Registry credentials
 
-The Registries tab stores registry logins for image pulls and update checks on the manager and selected workers. Each credential has a registry host, username, password or access token, and one or more host targets.
+The Registries tab stores registry logins for image pulls and update checks on the manager and selected workers. Each credential has a registry host, username, password or access token, and one or more host targets or host group targets.
 
 - Docker Hub, GHCR, and generic hostnames are accepted. Docker Hub aliases normalize to `https://index.docker.io/v1/`.
-- The secret is sealed with AES-256-GCM using the instance master key. API responses return only the registry, username, host targets, and timestamps.
+- The secret is sealed with AES-256-GCM using the instance master key. API responses return the registry, username, host and group target ids, group metadata, the current effective host list, and timestamps, never the secret.
+- Host group targets expand live to the hosts currently in those groups. The effective host set is the union of explicit hosts and group hosts; the Targets column shows the selected groups and those effective hosts. Editing targets does not rewrite stored group ids.
 - Editing with an empty secret keeps the saved value. A new credential requires a secret.
-- An enabled credential may target each host once per registry. A second enabled credential for the same registry and host is rejected with `registry_host_conflict`.
+- At least one host or group target is required (`registry_hosts_required`).
+- An enabled credential may target each effective host once per registry. A second enabled credential for the same registry and effective host is rejected with `registry_host_conflict`. Creating a credential that overlaps through a group is rejected the same way.
 - Pausing a credential removes it from every host config without deleting the record.
-- Saving or deleting a credential rewrites the manager's Docker config, pushes a fresh config to connected workers, and clears the in-memory remote digest cache.
+- Saving or deleting a credential, moving a host between groups, or deleting a host group rewrites the manager's Docker config, pushes a fresh config to connected workers, and clears the in-memory remote digest cache. A credential can end up with no effective hosts after a group delete; it remains stored without matching hosts.
 
 The manager writes `<data>/docker/config.json` with mode `0600` and sets `DOCKER_CONFIG` for its own Docker commands. A worker writes the matching file under `<worker data>/docker/config.json`, also `0600`, and uses it until the manager sends a replacement. The file contains base64 credentials, not sealed values. Both sides merge a visible host `~/.docker/config.json` (or `CETUS_HOST_DOCKER_CONFIG` on the manager) under the Cetus credentials, so a host-level `docker login` is used when no Cetus credential wins.
 
 | Method | Path | Scope | Behavior |
 |---|---|---|---|
-| `GET` | `/api/registries` | `settings:read` | List credentials without secrets |
-| `POST` | `/api/registries` | `settings:write` | Create a credential |
-| `PATCH` | `/api/registries/:id` | `settings:write` | Update registry, username, secret, hosts, or enabled state |
+| `GET` | `/api/registries` | `settings:read` | List credentials without secrets, including raw ids, groups, and effective hosts |
+| `POST` | `/api/registries` | `settings:write` | Create a credential with `hostIds` and/or `groupIds` |
+| `PATCH` | `/api/registries/:id` | `settings:write` | Update registry, username, secret, host or group targets, or enabled state |
 | `DELETE` | `/api/registries/:id` | `settings:write` | Delete a credential |
 
-Instance-restricted API keys cannot manage registry credentials. Audit rows record `registry.create`, `registry.update`, and `registry.delete` with the registry and host targets, never the secret.
+Instance-restricted API keys and users cannot manage registry credentials. Validation returns `422 registry_hosts_required`, `422 registry_hosts_invalid`, `422 registry_host_unknown`, `422 group_unknown`, or `422 registry_host_conflict`. Audit rows record `registry.create`, `registry.update`, and `registry.delete` with the registry, host ids, and group ids, never the secret.
 
 ## Appearance
 
-Glacier is the built-in palette. The Appearance tab stores an optional per-user override in `user_preference.palette`, so each account can choose Abyss, Iris, Kelp, Glacier, Bloom, or Ember independently. Clearing the choice returns the account to Glacier.
+Glacier is the built-in palette. The Appearance tab stores an optional per-user palette override in `user_preference.palette` and grouped-view layout state in `user_preference.ui`, so each account can keep its palette, Stacks Flat/Grouped choice, and collapsed groups independently.
 
-The login and invite pages apply the last palette used in that browser so the pre-auth screens do not flash the wrong accent. `PUT /api/preferences` updates the signed-in user's choice.
+- Palette ids are Abyss, Iris, Kelp, Glacier, Bloom, and Ember. Clearing the choice returns the account to the instance default, Glacier unless configured otherwise.
+- UI preference keys: `stacksGrouped` (boolean, default true), `collapsedStackGroups`, `collapsedOverviewGroups`, and `collapsedHostGroups` (string arrays of group ids, default empty). Collapsed groups and the Stacks layout toggle are saved when changed in the UI.
+- Group color dots use their own fixed color tokens and do not change with the palette. See [Host groups](host-groups.md).
+
+`GET /api/me` returns `preferences: { "palette": "<id>" | null, "ui": { ... } }`. `PUT /api/preferences` requires a signed-in user session (API keys cannot change user preferences) and accepts either field or both:
+
+```json
+{
+  "palette": "glacier",
+  "ui": {
+    "stacksGrouped": false,
+    "collapsedStackGroups": ["<group-id>"],
+    "collapsedOverviewGroups": [],
+    "collapsedHostGroups": []
+  }
+}
+```
+
+`palette: null` clears the personal override. A `ui` patch merges into the stored object; `stacksGrouped` must be a boolean and each collapsed list must be a list of strings. Invalid UI values return `422 invalid_ui_preferences`; an unknown palette returns `422 invalid_palette`. The response includes `preference`, `palette`, `defaultPalette`, and `ui`. Palette and UI changes write audit `preferences.palette` and `preferences.ui`. The login and invite pages apply the last palette used in that browser so pre-auth screens do not flash the wrong accent.
 
 ## Authentication
 
@@ -208,15 +242,17 @@ The response includes `changed`, `reindexRequired`, and the normalized settings 
 - Changing the public URL updates links immediately, but the better-auth issuer is fixed at process start. Restart to apply it.
 - OIDC provider configuration is fixed at process start. Save the form, then restart the manager to apply it.
 - SMTP and notification channel changes apply immediately.
-- Registry credential changes rewrite the Docker config immediately. A worker that is offline receives the latest config on reconnect.
+- Registry credential changes, host group assignment changes, and host group deletion rewrite the Docker config and resync connected workers immediately. A worker that is offline receives the latest config on reconnect.
+- User grants, key targets, and UI preferences apply immediately. Grant-based visibility updates on the next request.
 - Allowed origins update Cetus origin checks immediately. Restart if a proxy or auth provider still rejects a new origin.
 - Trust proxy applies immediately to audit IP capture and the Better Auth client IP rate-limit key. Cetus injects a trusted client IP header for Better Auth after resolving the forwarding headers or socket address.
 - Port, bind address, data directory, database path, and secret files are bootstrap-only.
-- User passwords, API keys, hosts, stacks, operations, and audit rows already live in SQLite.
+- User passwords, API keys, hosts, stacks, host groups, operations, and audit rows already live in SQLite.
 
 ## Related docs
 
 - [Architecture](architecture.md) - request flow, auth, and data ownership
+- [Host groups](host-groups.md) - host groups, grouped views, group targets, and access model
 - [Tasks](tasks.md) - schedules, targets, run history, migration
 - [API and MCP](api.md) - REST conventions, OpenAPI, and scopes
 - [Backups](backups.md) - backup contents and restore

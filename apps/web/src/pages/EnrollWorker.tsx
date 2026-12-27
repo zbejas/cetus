@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft, Check, Copy, KeyRound, Server, ShieldCheck, Terminal } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { useMe } from "../lib/queries";
+import { useHostGroups, useMe } from "../lib/queries";
 import { useToast } from "../components/Toast";
 import { Button, Input, PageHeader, Badge } from "../components/ui";
 import { cn } from "../lib/format";
@@ -15,8 +15,14 @@ interface Enrollment {
 
 export function EnrollWorkerPage() {
   const me = useMe();
+  const hostGroups = useHostGroups();
+  const groups = useMemo(
+    () => [...(hostGroups.data ?? [])].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name)),
+    [hostGroups.data],
+  );
   const toast = useToast();
   const [name, setName] = useState("");
+  const [groupId, setGroupId] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [enrollment, setEnrollment] = useState<Enrollment | null>(null);
@@ -29,7 +35,7 @@ export function EnrollWorkerPage() {
     setError(null);
     setLoading(true);
     try {
-      const result = await api.enrollHost(name.trim());
+      const result = await api.enrollHost(name.trim(), groupId || undefined);
       setEnrollment(result);
       toast.success("Worker token created", "It expires in 15 minutes and can be used once.");
     } catch (caught) {
@@ -117,6 +123,23 @@ bun apps/server/src/worker.ts`
                     maxLength={80}
                   />
                   <div className="help">Used for the host chip and audit trail. A random suffix keeps slugs unique.</div>
+                </div>
+
+                <div>
+                  <label className="label" htmlFor="worker-group">Host group (optional)</label>
+                  <select
+                    id="worker-group"
+                    className="select"
+                    value={groupId}
+                    onChange={(event) => setGroupId(event.target.value)}
+                    disabled={loading}
+                  >
+                    <option value="">Ungrouped</option>
+                    {groups.map((group) => (
+                      <option key={group.id} value={group.id}>{group.name}</option>
+                    ))}
+                  </select>
+                  <div className="help">New worker joins this group after enrollment. You can change it later on the host page.</div>
                 </div>
 
                 {error ? (

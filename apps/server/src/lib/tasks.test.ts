@@ -33,9 +33,65 @@ mock.module("../db/index.ts", () => ({
   runDatabaseMaintenance: () => {},
 }));
 
-const { createTask, listDashboardTasks, listTasks, setTaskEnabled, updateTask } = await import("./tasks.ts");
+const {
+  createTask,
+  getTaskDetail,
+  listDashboardTasks,
+  listTaskRuns,
+  listTasks,
+  previewTask,
+  setTaskEnabled,
+  updateTask,
+} = await import("./tasks.ts");
+const { createTaskRun, executeTaskRun } = await import("./taskRunner.ts");
 
 const actor: Actor = { type: "user", id: "user-test", name: "Test Admin", role: "admin", scopes: ["*"] };
+const otherAdmin: Actor = { type: "user", id: "user-other", name: "Other Admin", role: "admin", scopes: ["*"] };
+const restrictedActor: Actor = {
+  type: "user",
+  id: "user-restricted",
+  name: "Restricted Operator",
+  role: "operator",
+  scopes: ["tasks:read", "tasks:write"],
+};
+
+testDb.insert(schema.user).values([
+  { id: "user-test", name: "Test Admin", email: "test-admin@example.test", role: "admin", emailVerified: true },
+  { id: "user-other", name: "Other Admin", email: "other-admin@example.test", role: "admin", emailVerified: true },
+  { id: "user-restricted", name: "Restricted Operator", email: "restricted@example.test", role: "operator", emailVerified: true },
+]).run();
+
+testDb.insert(schema.hostGroup).values([
+  { id: "tg-group-alpha", name: "Group Alpha", position: 10 },
+  { id: "tg-group-beta", name: "Group Beta", position: 11 },
+]).run();
+testDb.insert(schema.host).values([
+  { id: "tg-host-alpha", name: "Alpha Worker", slug: "tg-host-alpha", kind: "worker", status: "offline", groupId: "tg-group-alpha" },
+  { id: "tg-host-beta", name: "Beta Worker", slug: "tg-host-beta", kind: "worker", status: "offline", groupId: "tg-group-beta" },
+  { id: "tg-host-solo", name: "Solo Worker", slug: "tg-host-solo", kind: "worker", status: "offline", groupId: null },
+]).run();
+testDb.insert(schema.stack).values([
+  { id: "tg-stack-alpha", hostId: "tg-host-alpha", name: "alpha", dir: "/tmp/alpha", projectName: "alpha", displayName: "Alpha", status: "running" },
+  { id: "tg-stack-beta", hostId: "tg-host-beta", name: "beta", dir: "/tmp/beta", projectName: "beta", displayName: "Beta", status: "stopped" },
+  { id: "tg-stack-solo", hostId: "tg-host-solo", name: "solo", dir: "/tmp/solo", projectName: "solo", displayName: "Solo", status: "running" },
+]).run();
+
+function setRestrictedGrant(hostIds: string[], stackIds: string[] = []) {
+  const values = {
+    hostIds: JSON.stringify(hostIds),
+    stackIds: JSON.stringify(stackIds),
+    groupIds: "[]",
+    updatedAt: new Date(),
+  };
+  const existing = testDb.select().from(schema.userGrant).where(eq(schema.userGrant.userId, restrictedActor.id)).get();
+  if (existing) {
+    testDb.update(schema.userGrant).set(values).where(eq(schema.userGrant.userId, restrictedActor.id)).run();
+  } else {
+    testDb.insert(schema.userGrant).values({ userId: restrictedActor.id, ...values }).run();
+  }
+}
+
+const groupCron = { kind: "cron", timezone: "UTC", onceAt: null, intervalMinutes: null, cron: "0 4 * * *" };
 
 function insertScheduledTask(input: {
   enabled: boolean;
@@ -414,5 +470,400 @@ describe("dashboard task list", () => {
     expect(target?.stackId).toBeNull();
     expect(target?.stackName).toBe("Removable");
     expect(listTasks(actor).tasks.find((task) => task.id === detail.id)?.targetPreview[0]).toBe("Removable");
+  });
+});
+
+function thrownError(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  return null;
+}
+
+describe("group tasks and access scoping", () => {
+  test("persists group selections, ungrouped, and creator on create and update", () => {
+    const detail = createTask({
+      name: "Group update",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      targets: [],
+      excludeStackIds: ["tg-stack-solo"],
+      groupIds: [" tg-group-alpha ", "tg-group-alpha", "tg-group-beta"],
+      includeUngrouped: true,
+      schedule: groupCron,
+    }, actor);
+    expect(detail.groupIds).toEqual(["tg-group-alpha", "tg-group-beta"]);
+    expect(detail.includeUngrouped).toBe(true);
+    expect(detail.targets).toEqual([]);
+    expect(detail.excludeStackIds).toEqual(["tg-stack-solo"]);
+
+    const row = taskRow(detail.id);
+    expect(row?.includeUngrouped).toBe(true);
+    expect(row?.createdById).toBe(actor.id);
+    expect(row?.createdBy).toBe(actor.name);
+    const groupRows = testDb.select().from(schema.taskGroup)
+      .where(eq(schema.taskGroup.taskId, detail.id))
+      .all()
+      .sort((a, b) => a.position - b.position);
+    expect(groupRows.map((entry) => entry.groupId)).toEqual(["tg-group-alpha", "tg-group-beta"]);
+
+    const updated = updateTask(detail.id, {
+      name: "Group update",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      targets: [],
+      excludeStackIds: [],
+      groupIds: ["tg-group-beta"],
+      includeUngrouped: false,
+      schedule: groupCron,
+    }, otherAdmin);
+    expect(updated.groupIds).toEqual(["tg-group-beta"]);
+    expect(updated.includeUngrouped).toBe(false);
+    expect(taskRow(detail.id)?.createdById).toBe(actor.id);
+    expect(taskRow(detail.id)?.createdBy).toBe(actor.name);
+    expect(testDb.select().from(schema.taskGroup)
+      .where(eq(schema.taskGroup.taskId, detail.id))
+      .all()
+      .map((entry) => entry.groupId)).toEqual(["tg-group-beta"]);
+
+    const selected = updateTask(detail.id, {
+      name: "Selected after group",
+      action: "update",
+      enabled: true,
+      targetMode: "selected",
+      targets: [{ stackId: "tg-stack-alpha", services: [], excludeServices: [] }],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, otherAdmin);
+    expect(selected.groupIds).toEqual([]);
+    expect(selected.includeUngrouped).toBe(false);
+    expect(selected.targets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+    expect(testDb.select().from(schema.taskGroup)
+      .where(eq(schema.taskGroup.taskId, detail.id))
+      .all()).toEqual([]);
+    expect(taskRow(detail.id)?.createdById).toBe(actor.id);
+  });
+
+  test("deleting a host group cascades task_group rows and keeps other group targets", () => {
+    testDb.insert(schema.hostGroup).values({ id: "tg-group-cascade", name: "Group Cascade", position: 12 }).run();
+    const detail = createTask({
+      name: "Cascade group task",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      targets: [],
+      excludeStackIds: [],
+      groupIds: ["tg-group-alpha", "tg-group-cascade"],
+      includeUngrouped: false,
+      schedule: groupCron,
+    }, actor);
+    testDb.delete(schema.hostGroup).where(eq(schema.hostGroup.id, "tg-group-cascade")).run();
+    expect(testDb.select().from(schema.taskGroup)
+      .where(eq(schema.taskGroup.taskId, detail.id))
+      .all()
+      .map((entry) => entry.groupId)).toEqual(["tg-group-alpha"]);
+    const after = getTaskDetail(detail.id, actor);
+    expect(after.groupIds).toEqual(["tg-group-alpha"]);
+    expect(after.includeUngrouped).toBe(false);
+    expect(after.resolvedTargets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+  });
+
+  test("restricted users see own all/group tasks, allowed selections, and admin tasks resolve with owner access", () => {
+    setRestrictedGrant(["tg-host-alpha"]);
+
+    const adminAll = createTask({
+      name: "Admin all task",
+      action: "update",
+      enabled: true,
+      targetMode: "all",
+      targets: [],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, actor);
+
+    const ownAll = createTask({
+      name: "Restricted all task",
+      action: "update",
+      enabled: true,
+      targetMode: "all",
+      targets: [],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, restrictedActor);
+    expect(ownAll.resolvedTargets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+
+    const restrictedList = listTasks(restrictedActor).tasks;
+    expect(restrictedList.some((task) => task.id === adminAll.id)).toBe(false);
+    expect(restrictedList.some((task) => task.id === ownAll.id)).toBe(true);
+    const error = thrownError(() => getTaskDetail(adminAll.id, restrictedActor));
+    expect(error).toBeInstanceOf(ApiError);
+    if (!(error instanceof ApiError)) throw new Error("expected ApiError");
+    expect(error.status).toBe(404);
+
+    const adminView = getTaskDetail(ownAll.id, actor);
+    expect(adminView.resolvedTargets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+    expect(listTasks(actor).tasks.some((task) => task.id === adminAll.id)).toBe(true);
+    expect(listTasks(actor).tasks.some((task) => task.id === ownAll.id)).toBe(true);
+
+    const ownGroup = createTask({
+      name: "Restricted group task",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      targets: [],
+      excludeStackIds: [],
+      groupIds: ["tg-group-alpha"],
+      includeUngrouped: false,
+      schedule: groupCron,
+    }, restrictedActor);
+    expect(ownGroup.resolvedTargets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+    expect(listTasks(restrictedActor).tasks.some((task) => task.id === ownGroup.id)).toBe(true);
+
+    const ownOtherGroup = createTask({
+      name: "Restricted other group task",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      targets: [],
+      excludeStackIds: [],
+      groupIds: ["tg-group-beta"],
+      includeUngrouped: false,
+      schedule: groupCron,
+    }, restrictedActor);
+    expect(ownOtherGroup.groupIds).toEqual(["tg-group-beta"]);
+    expect(ownOtherGroup.resolvedTargets).toEqual([]);
+    expect(ownOtherGroup.warnings).toContain("No stacks match this task.");
+
+    const selectedAllowed = createTask({
+      name: "Selected allowed",
+      action: "update",
+      enabled: true,
+      targetMode: "selected",
+      targets: [{ stackId: "tg-stack-alpha", services: [], excludeServices: [] }],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, actor);
+    const selectedMixed = createTask({
+      name: "Selected mixed",
+      action: "update",
+      enabled: true,
+      targetMode: "selected",
+      targets: [
+        { stackId: "tg-stack-alpha", services: [], excludeServices: [] },
+        { stackId: "tg-stack-beta", services: [], excludeServices: [] },
+      ],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, actor);
+    const restrictedAfter = listTasks(restrictedActor).tasks;
+    expect(restrictedAfter.some((task) => task.id === selectedAllowed.id)).toBe(true);
+    expect(restrictedAfter.some((task) => task.id === selectedMixed.id)).toBe(false);
+    expect(getTaskDetail(selectedAllowed.id, restrictedActor).id).toBe(selectedAllowed.id);
+    expect(thrownError(() => getTaskDetail(selectedMixed.id, restrictedActor))).toBeInstanceOf(ApiError);
+    expect(listTasks(restrictedActor).tasks.map((task) => task.id)).not.toContain(adminAll.id);
+
+    const selectedDenied = thrownError(() => createTask({
+      name: "Denied selection",
+      action: "update",
+      enabled: true,
+      targetMode: "selected",
+      targets: [{ stackId: "tg-stack-beta", services: [], excludeServices: [] }],
+      excludeStackIds: [],
+      schedule: groupCron,
+    }, restrictedActor));
+    expect(selectedDenied).toBeInstanceOf(ApiError);
+    if (!(selectedDenied instanceof ApiError)) throw new Error("expected ApiError");
+    expect(selectedDenied.status).toBe(403);
+    expect(selectedDenied.code).toBe("target_forbidden");
+
+    testDb.update(schema.userGrant)
+      .set({ hostIds: JSON.stringify(["tg-host-beta"]), updatedAt: new Date() })
+      .where(eq(schema.userGrant.userId, restrictedActor.id))
+      .run();
+    const liveView = getTaskDetail(ownAll.id, actor);
+    expect(liveView.resolvedTargets.map((target) => target.stackId)).toEqual(["tg-stack-beta"]);
+    setRestrictedGrant(["tg-host-alpha"]);
+
+    testDb.insert(schema.taskRun).values({
+      id: "tg-run-visible",
+      taskId: selectedAllowed.id,
+      taskName: selectedAllowed.name,
+      trigger: "manual",
+      status: "success",
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      actorName: actor.name,
+      summary: "2 succeeded",
+    }).run();
+    testDb.insert(schema.taskRunTarget).values([
+      {
+        id: "tg-run-target-alpha",
+        runId: "tg-run-visible",
+        stackId: "tg-stack-alpha",
+        stackName: "alpha",
+        hostId: "tg-host-alpha",
+        hostName: "Alpha Worker",
+        services: "[]",
+        status: "success",
+      },
+      {
+        id: "tg-run-target-beta",
+        runId: "tg-run-visible",
+        stackId: "tg-stack-beta",
+        stackName: "beta",
+        hostId: "tg-host-beta",
+        hostName: "Beta Worker",
+        services: "[]",
+        status: "success",
+      },
+    ]).run();
+
+    const restrictedRuns = listTaskRuns(selectedAllowed.id, restrictedActor);
+    expect(restrictedRuns).toHaveLength(1);
+    expect(restrictedRuns[0].targets.map((target) => target.stackId)).toEqual(["tg-stack-alpha"]);
+    expect(listTaskRuns(selectedAllowed.id, actor)[0].targets).toHaveLength(2);
+
+    testDb.insert(schema.apiKey).values({
+      id: "tg-key-restricted",
+      name: "Restricted Key",
+      prefix: "tgkeyrestrict1",
+      hash: "test-hash",
+      scopes: JSON.stringify(["tasks:read", "tasks:write"]),
+      hostIds: JSON.stringify(["tg-host-alpha"]),
+      stackIds: "[]",
+      groupIds: "[]",
+      createdBy: actor.id,
+    }).run();
+    const keyActor: Actor = {
+      type: "key",
+      id: "tg-key-restricted",
+      name: "Restricted Key",
+      role: "key",
+      scopes: ["tasks:read", "tasks:write"],
+      keyId: "tg-key-restricted",
+    };
+    const keyTasks = listTasks(keyActor).tasks;
+    expect(keyTasks.some((task) => task.id === selectedAllowed.id)).toBe(true);
+    expect(keyTasks.some((task) => task.id === selectedMixed.id)).toBe(false);
+    expect(keyTasks.some((task) => task.id === adminAll.id)).toBe(false);
+    expect(keyTasks.some((task) => task.id === ownAll.id)).toBe(false);
+    expect(keyTasks.some((task) => task.id === ownGroup.id)).toBe(false);
+    expect(getTaskDetail(selectedAllowed.id, keyActor).id).toBe(selectedAllowed.id);
+    expect(thrownError(() => getTaskDetail(adminAll.id, keyActor))).toBeInstanceOf(ApiError);
+    expect(listTaskRuns(selectedAllowed.id, keyActor)[0].targets.map((target) => target.stackId))
+      .toEqual(["tg-stack-alpha"]);
+  });
+
+  test("runner resolves group and all tasks with the task owner access", async () => {
+    setRestrictedGrant(["tg-host-alpha"]);
+    testDb.insert(schema.task).values({
+      id: "tg-task-runner-owner",
+      name: "Runner owner group",
+      action: "update",
+      enabled: true,
+      targetMode: "group",
+      excludeStackIds: "[]",
+      includeUngrouped: false,
+      scheduleKind: "cron",
+      timezone: "UTC",
+      cron: "0 4 * * *",
+      updateOptions: "{}",
+      createdBy: restrictedActor.name,
+      createdById: restrictedActor.id,
+    }).run();
+    testDb.insert(schema.taskGroup).values([
+      { id: "tg-runner-group-1", taskId: "tg-task-runner-owner", groupId: "tg-group-alpha", position: 0 },
+      { id: "tg-runner-group-2", taskId: "tg-task-runner-owner", groupId: "tg-group-beta", position: 1 },
+    ]).run();
+    const ownerTask = taskRow("tg-task-runner-owner")!;
+    const ownerRun = createTaskRun(ownerTask, { trigger: "schedule", actorName: "Scheduler" });
+    await executeTaskRun(ownerRun.id);
+    const ownerTargets = testDb.select().from(schema.taskRunTarget)
+      .where(eq(schema.taskRunTarget.runId, ownerRun.id))
+      .all();
+    expect(ownerTargets).toHaveLength(1);
+    expect(ownerTargets[0].stackId).toBe("tg-stack-alpha");
+    expect(ownerTargets[0].status).toBe("skipped");
+    expect(ownerTargets[0].error).toBe("Worker is offline.");
+    const ownerRunAfter = testDb.select().from(schema.taskRun)
+      .where(eq(schema.taskRun.id, ownerRun.id))
+      .get();
+    expect(ownerRunAfter?.status).toBe("skipped");
+    expect(ownerRunAfter?.summary).toBe("1 skipped");
+
+    testDb.insert(schema.task).values({
+      id: "tg-task-runner-missing",
+      name: "Runner missing owner",
+      action: "update",
+      enabled: true,
+      targetMode: "all",
+      excludeStackIds: "[]",
+      includeUngrouped: false,
+      scheduleKind: "cron",
+      timezone: "UTC",
+      cron: "0 4 * * *",
+      updateOptions: "{}",
+      createdBy: "Ghost",
+      createdById: "ghost-user-missing",
+    }).run();
+    const missingTask = taskRow("tg-task-runner-missing")!;
+    const missingRun = createTaskRun(missingTask, { trigger: "schedule", actorName: "Scheduler" });
+    await executeTaskRun(missingRun.id);
+    expect(testDb.select().from(schema.taskRunTarget)
+      .where(eq(schema.taskRunTarget.runId, missingRun.id))
+      .all()).toEqual([]);
+    const missingRunAfter = testDb.select().from(schema.taskRun)
+      .where(eq(schema.taskRun.id, missingRun.id))
+      .get();
+    expect(missingRunAfter?.status).toBe("skipped");
+    expect(missingRunAfter?.summary).toBe("No targets resolved.");
+  });
+
+  test("group lifecycle warnings count omitted Cetus stacks on targeted hosts", () => {
+    testDb.insert(schema.hostGroup).values({ id: "tg-group-cetus", name: "Group Cetus", position: 13 }).run();
+    testDb.insert(schema.host).values({
+      id: "tg-host-cetus",
+      name: "Cetus Host",
+      slug: "tg-host-cetus",
+      kind: "worker",
+      status: "online",
+      groupId: "tg-group-cetus",
+    }).run();
+    testDb.insert(schema.stack).values({
+      id: "tg-stack-cetus",
+      hostId: "tg-host-cetus",
+      name: "cetus-worker",
+      dir: "/tmp/cetus-worker",
+      projectName: "cetus-worker",
+      displayName: "Cetus Worker",
+      status: "running",
+    }).run();
+    try {
+      const base = {
+        name: "Group lifecycle",
+        action: "restart",
+        enabled: true,
+        targetMode: "group",
+        targets: [],
+        excludeStackIds: [],
+        groupIds: ["tg-group-cetus"],
+        includeUngrouped: false,
+        schedule: groupCron,
+      };
+      const lifecycle = previewTask(base, actor);
+      expect(lifecycle.targets).toEqual([]);
+      expect(lifecycle.warnings).toContain("1 Cetus stack excluded from group tasks.");
+
+      const update = previewTask({ ...base, action: "update" }, actor);
+      expect(update.targets.map((target) => target.stackId)).toEqual(["tg-stack-cetus"]);
+    } finally {
+      testDb.delete(schema.stack).where(eq(schema.stack.id, "tg-stack-cetus")).run();
+      testDb.delete(schema.host).where(eq(schema.host.id, "tg-host-cetus")).run();
+      testDb.delete(schema.hostGroup).where(eq(schema.hostGroup.id, "tg-group-cetus")).run();
+    }
   });
 });

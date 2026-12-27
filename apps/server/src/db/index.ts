@@ -71,7 +71,31 @@ function migrateTaskTargetSnapshot() {
   }
 }
 
+function addColumnIfMissing(table: string, column: string, definition: string) {
+  const columns = sqlite.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (columns.length === 0) return;
+  if (columns.some((entry) => entry.name === column)) return;
+  sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+function migrateHostGroupColumns() {
+  addColumnIfMissing("host", "group_id", "TEXT REFERENCES host_group(id) ON DELETE SET NULL");
+  addColumnIfMissing("task", "created_by_id", "TEXT");
+  addColumnIfMissing("task", "include_ungrouped", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("api_key", "group_ids", "TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing("registry_credential", "group_ids", "TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing("user_preference", "ui", "TEXT NOT NULL DEFAULT '{}'");
+  sqlite.exec("CREATE INDEX IF NOT EXISTS host_group_idx ON host(group_id);");
+}
+
 migrateTaskTargetSnapshot();
+migrateHostGroupColumns();
+sqlite.exec("DELETE FROM task_target WHERE NOT EXISTS (SELECT 1 FROM task t WHERE t.id = task_target.task_id);");
+
+const foreignKeyViolations = sqlite.query("PRAGMA foreign_key_check").all();
+if (foreignKeyViolations.length > 0) {
+  throw new Error(`database migration left foreign key violations: ${JSON.stringify(foreignKeyViolations)}`);
+}
 
 export function runDatabaseMaintenance() {
   sqlite.exec("PRAGMA analysis_limit = 400; PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");

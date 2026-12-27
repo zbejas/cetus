@@ -9,7 +9,7 @@ export const TASK_ACTION_LABELS: Record<TaskAction, string> = {
   down: "Stop and remove",
 };
 
-export type TaskTargetMode = "all" | "selected";
+export type TaskTargetMode = "all" | "selected" | "group";
 export type TaskTrigger = "schedule" | "manual";
 export type TaskScheduleKind = "once" | "interval" | "cron";
 
@@ -56,6 +56,8 @@ export interface TaskInput {
   targetMode: TaskTargetMode;
   targets: TaskTargetInput[];
   excludeStackIds: string[];
+  groupIds?: string[];
+  includeUngrouped?: boolean;
   schedule: TaskSchedule;
   updateOptions?: TaskUpdateOptions;
   acknowledged?: boolean;
@@ -100,6 +102,8 @@ export interface TaskSummary {
 export interface TaskDetail extends TaskSummary {
   targets: TaskTargetInput[];
   excludeStackIds: string[];
+  groupIds: string[];
+  includeUngrouped: boolean;
   updateOptions: TaskUpdateOptions | null;
   resolvedTargets: TaskTargetView[];
   warnings: string[];

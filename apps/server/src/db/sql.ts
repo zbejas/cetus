@@ -46,12 +46,22 @@ CREATE TABLE IF NOT EXISTS verification (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS verification_identifier_idx ON verification(identifier);
+CREATE TABLE IF NOT EXISTS host_group (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT 'glacier',
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS host_group_name_idx ON host_group(name);
 CREATE TABLE IF NOT EXISTS host (
   id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL,
   slug TEXT NOT NULL UNIQUE,
   kind TEXT NOT NULL DEFAULT 'local',
   status TEXT NOT NULL DEFAULT 'offline',
+  group_id TEXT REFERENCES host_group(id) ON DELETE SET NULL,
   docker_version TEXT,
   os TEXT,
   arch TEXT,
@@ -132,6 +142,7 @@ CREATE TABLE IF NOT EXISTS api_key (
   scopes TEXT NOT NULL DEFAULT '[]',
   host_ids TEXT NOT NULL DEFAULT '[]',
   stack_ids TEXT NOT NULL DEFAULT '[]',
+  group_ids TEXT NOT NULL DEFAULT '[]',
   created_by TEXT,
   created_at INTEGER NOT NULL,
   last_used_at INTEGER,
@@ -149,6 +160,7 @@ CREATE TABLE IF NOT EXISTS registry_credential (
   username TEXT NOT NULL,
   secret TEXT NOT NULL,
   host_ids TEXT NOT NULL DEFAULT '[]',
+  group_ids TEXT NOT NULL DEFAULT '[]',
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -157,6 +169,14 @@ CREATE INDEX IF NOT EXISTS registry_credential_registry_idx ON registry_credenti
 CREATE TABLE IF NOT EXISTS user_preference (
   user_id TEXT PRIMARY KEY NOT NULL REFERENCES user(id) ON DELETE CASCADE,
   palette TEXT,
+  ui TEXT NOT NULL DEFAULT '{}',
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_grant (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+  host_ids TEXT NOT NULL DEFAULT '[]',
+  stack_ids TEXT NOT NULL DEFAULT '[]',
+  group_ids TEXT NOT NULL DEFAULT '[]',
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invite (
@@ -240,6 +260,7 @@ CREATE TABLE IF NOT EXISTS task (
   enabled INTEGER NOT NULL DEFAULT 1,
   target_mode TEXT NOT NULL DEFAULT 'all',
   exclude_stack_ids TEXT NOT NULL DEFAULT '[]',
+  include_ungrouped INTEGER NOT NULL DEFAULT 0,
   schedule_kind TEXT NOT NULL DEFAULT 'cron',
   timezone TEXT NOT NULL,
   once_at INTEGER,
@@ -251,10 +272,20 @@ CREATE TABLE IF NOT EXISTS task (
   last_status TEXT,
   completed_at INTEGER,
   created_by TEXT NOT NULL DEFAULT 'system',
+  created_by_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_enabled_next_idx ON task(enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS task_group (
+  id TEXT PRIMARY KEY NOT NULL,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES host_group(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS task_group_task_group_idx ON task_group(task_id, group_id);
+CREATE INDEX IF NOT EXISTS task_group_task_idx ON task_group(task_id);
+CREATE INDEX IF NOT EXISTS task_group_group_idx ON task_group(group_id);
 CREATE TABLE IF NOT EXISTS task_target (
   id TEXT PRIMARY KEY NOT NULL,
   task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
