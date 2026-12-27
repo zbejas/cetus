@@ -90,49 +90,231 @@ export function parseLabels(value: string | null | undefined): Record<string, st
   return result;
 }
 
-export async function getDockerInfo(): Promise<DockerInfo | null> {
-  const [result, versionResult] = await Promise.all([
-    docker(["info", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
-    docker(["version", "--format", "{{.Server.APIVersion}}"], { timeoutMs: 10_000 }),
-  ]);
-  if (result.exitCode !== 0) return null;
-  try {
-    const raw = JSON.parse(result.stdout);
-    return {
-      serverVersion: raw.ServerVersion ?? "unknown",
-      apiVersion: versionResult.stdout.trim() || raw.APIVersion || "unknown",
-      os: raw.OperatingSystem ?? "unknown",
-      kernel: raw.KernelVersion ?? "unknown",
-      architecture: raw.Architecture ?? "unknown",
-      cpus: raw.NCPU ?? 0,
-      memory: raw.MemTotal ?? 0,
-      dockerRootDir: raw.DockerRootDir ?? "",
-      driver: raw.Driver ?? "",
-      containers: raw.Containers ?? 0,
-      containersRunning: raw.ContainersRunning ?? 0,
-      containersPaused: raw.ContainersPaused ?? 0,
-      containersStopped: raw.ContainersStopped ?? 0,
-      images: raw.Images ?? 0,
-      warnings: raw.Warnings ?? null,
-    };
-  } catch {
-    return null;
-  }
+type InventoryDockerRunner = (
+  args: string[],
+  options?: { cwd?: string; timeoutMs?: number },
+) => Promise<CommandResult>;
+
+type InventoryLocalRunner = (
+  args: string[],
+  options?: { timeoutMs?: number },
+) => Promise<CommandResult>;
+
+export interface InventoryCacheTtls {
+  dockerInfoMs: number;
+  imagesMs: number;
+  volumesMs: number;
+  networksMs: number;
+  systemDfMs: number;
+  diskUsageMs: number;
+  containersMs: number;
 }
 
-let containersCache: { at: number; value: Promise<DockerContainer[]> } | null = null;
+export const INVENTORY_CACHE_TTLS: InventoryCacheTtls = {
+  dockerInfoMs: 5 * 60_000,
+  imagesMs: 60_000,
+  volumesMs: 60_000,
+  networksMs: 60_000,
+  systemDfMs: 5 * 60_000,
+  diskUsageMs: 60_000,
+  containersMs: 1_500,
+};
 
-export function invalidateContainerCache() {
-  containersCache = null;
+export interface InventoryCaches {
+  getDockerInfo(): Promise<DockerInfo | null>;
+  listImages(): Promise<DockerImage[]>;
+  listVolumes(): Promise<DockerVolume[]>;
+  listNetworks(): Promise<DockerNetwork[]>;
+  getSystemDf(): Promise<DockerDfRow[]>;
+  getDiskUsage(): Promise<{ used: number; total: number; available: number } | null>;
+  listContainers(force?: boolean): Promise<DockerContainer[]>;
+  invalidateContainerCache(): void;
+  invalidateInventoryCaches(): void;
 }
 
-export async function listContainers(force = false): Promise<DockerContainer[]> {
-  if (!force && containersCache && Date.now() - containersCache.at < 1_500) {
-    return containersCache.value;
+function parseDf(output: string) {
+  const line = output.trim().split("\n").at(-1);
+  if (!line) return null;
+  const parts = line.split(/\s+/);
+  if (parts.length < 4) return null;
+  return {
+    total: Number(parts[1]) * 1024,
+    used: Number(parts[2]) * 1024,
+    available: Number(parts[3]) * 1024,
+  };
+}
+
+function createTtlCache<T>(
+  loader: () => Promise<T>,
+  options: { ttlMs: number; now: () => number; isCacheable?: (value: T) => boolean },
+) {
+  const isCacheable = options.isCacheable ?? (() => true);
+  let cached: { at: number; value: T } | null = null;
+  let inflight: Promise<T> | null = null;
+  let inflightToken: object | null = null;
+  let generation = 0;
+
+  async function get(): Promise<T> {
+    if (cached && options.now() - cached.at < options.ttlMs) return cached.value;
+    if (inflight) return inflight;
+    const startedGeneration = generation;
+    const token = {};
+    let promise: Promise<T>;
+    try {
+      promise = Promise.resolve(loader())
+        .then((value) => {
+          if (isCacheable(value) && startedGeneration === generation) {
+            cached = { at: options.now(), value };
+          }
+          return value;
+        })
+        .finally(() => {
+          if (inflightToken === token) {
+            inflight = null;
+            inflightToken = null;
+          }
+        });
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    inflight = promise;
+    inflightToken = token;
+    return promise;
   }
-  const value = (async () => {
-    const result = await docker(["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeoutMs: 15_000 });
-    if (result.exitCode !== 0) return [];
+
+  function invalidate() {
+    generation += 1;
+    cached = null;
+    inflight = null;
+    inflightToken = null;
+  }
+
+  return { get, invalidate };
+}
+
+export function createInventoryCaches(
+  runDocker: InventoryDockerRunner,
+  runLocal: InventoryLocalRunner,
+  options: { now?: () => number; ttlMs?: Partial<InventoryCacheTtls> } = {},
+): InventoryCaches {
+  const now = options.now ?? Date.now;
+  const ttls = { ...INVENTORY_CACHE_TTLS, ...options.ttlMs };
+
+  const dockerInfoCache = createTtlCache<DockerInfo | null>(async () => {
+    const [result, versionResult] = await Promise.all([
+      runDocker(["info", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
+      runDocker(["version", "--format", "{{.Server.APIVersion}}"], { timeoutMs: 10_000 }),
+    ]);
+    if (result.exitCode !== 0) return null;
+    try {
+      const raw = JSON.parse(result.stdout);
+      return {
+        serverVersion: raw.ServerVersion ?? "unknown",
+        apiVersion: versionResult.stdout.trim() || raw.APIVersion || "unknown",
+        os: raw.OperatingSystem ?? "unknown",
+        kernel: raw.KernelVersion ?? "unknown",
+        architecture: raw.Architecture ?? "unknown",
+        cpus: raw.NCPU ?? 0,
+        memory: raw.MemTotal ?? 0,
+        dockerRootDir: raw.DockerRootDir ?? "",
+        driver: raw.Driver ?? "",
+        containers: raw.Containers ?? 0,
+        containersRunning: raw.ContainersRunning ?? 0,
+        containersPaused: raw.ContainersPaused ?? 0,
+        containersStopped: raw.ContainersStopped ?? 0,
+        images: raw.Images ?? 0,
+        warnings: raw.Warnings ?? null,
+      };
+    } catch {
+      return null;
+    }
+  }, { ttlMs: ttls.dockerInfoMs, now, isCacheable: (value) => value !== null });
+
+  const imagesCache = createTtlCache<DockerImage[] | null>(async () => {
+    const [tagged, dangling] = await Promise.all([
+      runDocker(["images", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
+      runDocker(["images", "--filter", "dangling=true", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
+    ]);
+    if (tagged.exitCode !== 0) return null;
+    const rows = [
+      ...parseJsonLines<Record<string, any>>(tagged.stdout),
+      ...(dangling.exitCode === 0 ? parseJsonLines<Record<string, any>>(dangling.stdout) : []),
+    ];
+    const seen = new Set<string>();
+    return rows
+      .map((row) => ({
+        repository: row.Repository ?? "",
+        tag: row.Tag ?? "",
+        id: row.ID ?? "",
+        digest: row.Digest && row.Digest !== "<none>" ? row.Digest : null,
+        size: row.Size ?? "",
+        createdSince: row.CreatedSince ?? "",
+        createdAt: row.CreatedAt ?? "",
+      }))
+      .filter((row) => {
+        const key = `${row.repository}:${row.tag}:${row.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  }, { ttlMs: ttls.imagesMs, now, isCacheable: (value) => value !== null });
+
+  const volumesCache = createTtlCache<DockerVolume[] | null>(async () => {
+    const result = await runDocker(["volume", "ls", "--format", "{{json .}}"], { timeoutMs: 15_000 });
+    if (result.exitCode !== 0) return null;
+    return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
+      name: row.Name ?? "",
+      driver: row.Driver ?? "",
+      mountpoint: row.Mountpoint ?? "",
+      scope: row.Scope ?? "",
+      createdAt: row.CreatedAt ?? "",
+    }));
+  }, { ttlMs: ttls.volumesMs, now, isCacheable: (value) => value !== null });
+
+  const networksCache = createTtlCache<DockerNetwork[] | null>(async () => {
+    const result = await runDocker(["network", "ls", "--format", "{{json .}}"], { timeoutMs: 15_000 });
+    if (result.exitCode !== 0) return null;
+    return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
+      id: row.ID ?? "",
+      name: row.Name ?? "",
+      driver: row.Driver ?? "",
+      scope: row.Scope ?? "",
+      ipv6: String(row.IPv6) === "true",
+      internal: String(row.Internal) === "true",
+      createdAt: row.CreatedAt ?? "",
+    }));
+  }, { ttlMs: ttls.networksMs, now, isCacheable: (value) => value !== null });
+
+  const systemDfCache = createTtlCache<DockerDfRow[] | null>(async () => {
+    const result = await runDocker(["system", "df", "--format", "{{json .}}"], { timeoutMs: 20_000 });
+    if (result.exitCode !== 0) return null;
+    return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
+      type: row.Type ?? "",
+      totalCount: String(row.TotalCount ?? "0"),
+      active: String(row.Active ?? "0"),
+      size: row.Size ?? "",
+      reclaimable: row.Reclaimable ?? "",
+    }));
+  }, { ttlMs: ttls.systemDfMs, now, isCacheable: (value) => value !== null });
+
+  const diskUsageCache = createTtlCache<{ used: number; total: number; available: number } | null>(async () => {
+    const result = await runLocal(["df", "-Pk", "/var/lib/docker"], { timeoutMs: 5_000 });
+    if (result.exitCode !== 0) {
+      const fallback = await runLocal(["df", "-Pk", "/"], { timeoutMs: 5_000 });
+      if (fallback.exitCode !== 0) return null;
+      return parseDf(fallback.stdout);
+    }
+    return parseDf(result.stdout);
+  }, { ttlMs: ttls.diskUsageMs, now, isCacheable: (value) => value !== null });
+
+  let containersCache: { at: number; value: DockerContainer[] } | null = null;
+  let containersInflight: Promise<DockerContainer[]> | null = null;
+  let containersInflightToken: object | null = null;
+  let containersGeneration = 0;
+
+  async function loadContainers(): Promise<DockerContainer[] | null> {
+    const result = await runDocker(["ps", "-a", "--no-trunc", "--format", "{{json .}}"], { timeoutMs: 15_000 });
+    if (result.exitCode !== 0) return null;
     return parseJsonLines<Record<string, any>>(result.stdout).map((row) => {
       const labels = parseLabels(row.Labels);
       return {
@@ -150,98 +332,109 @@ export async function listContainers(force = false): Promise<DockerContainer[]> 
         unmanaged: !labels["com.docker.compose.project"],
       };
     });
-  })();
-  containersCache = { at: Date.now(), value };
-  return value;
-}
-
-export async function listImages(): Promise<DockerImage[]> {
-  const [tagged, dangling] = await Promise.all([
-    docker(["images", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
-    docker(["images", "--filter", "dangling=true", "--format", "{{json .}}"], { timeoutMs: 15_000 }),
-  ]);
-  if (tagged.exitCode !== 0) return [];
-  const rows = [
-    ...parseJsonLines<Record<string, any>>(tagged.stdout),
-    ...(dangling.exitCode === 0 ? parseJsonLines<Record<string, any>>(dangling.stdout) : []),
-  ];
-  const seen = new Set<string>();
-  return rows
-    .map((row) => ({
-      repository: row.Repository ?? "",
-      tag: row.Tag ?? "",
-      id: row.ID ?? "",
-      digest: row.Digest && row.Digest !== "<none>" ? row.Digest : null,
-      size: row.Size ?? "",
-      createdSince: row.CreatedSince ?? "",
-      createdAt: row.CreatedAt ?? "",
-    }))
-    .filter((row) => {
-      const key = `${row.repository}:${row.tag}:${row.id}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-}
-
-export async function listVolumes(): Promise<DockerVolume[]> {
-  const result = await docker(["volume", "ls", "--format", "{{json .}}"], { timeoutMs: 15_000 });
-  if (result.exitCode !== 0) return [];
-  return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
-    name: row.Name ?? "",
-    driver: row.Driver ?? "",
-    mountpoint: row.Mountpoint ?? "",
-    scope: row.Scope ?? "",
-    createdAt: row.CreatedAt ?? "",
-  }));
-}
-
-export async function listNetworks(): Promise<DockerNetwork[]> {
-  const result = await docker(["network", "ls", "--format", "{{json .}}"], { timeoutMs: 15_000 });
-  if (result.exitCode !== 0) return [];
-  return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
-    id: row.ID ?? "",
-    name: row.Name ?? "",
-    driver: row.Driver ?? "",
-    scope: row.Scope ?? "",
-    ipv6: String(row.IPv6) === "true",
-    internal: String(row.Internal) === "true",
-    createdAt: row.CreatedAt ?? "",
-  }));
-}
-
-export async function getSystemDf(): Promise<DockerDfRow[]> {
-  const result = await docker(["system", "df", "--format", "{{json .}}"], { timeoutMs: 20_000 });
-  if (result.exitCode !== 0) return [];
-  return parseJsonLines<Record<string, any>>(result.stdout).map((row) => ({
-    type: row.Type ?? "",
-    totalCount: String(row.TotalCount ?? "0"),
-    active: String(row.Active ?? "0"),
-    size: row.Size ?? "",
-    reclaimable: row.Reclaimable ?? "",
-  }));
-}
-
-export async function getDiskUsage(): Promise<{ used: number; total: number; available: number } | null> {
-  const result = await runCommand(["df", "-Pk", "/var/lib/docker"], { timeoutMs: 5_000 });
-  if (result.exitCode !== 0) {
-    const fallback = await runCommand(["df", "-Pk", "/"], { timeoutMs: 5_000 });
-    if (fallback.exitCode !== 0) return null;
-    return parseDf(fallback.stdout);
   }
-  return parseDf(result.stdout);
+
+  function listContainers(force = false): Promise<DockerContainer[]> {
+    if (!force) {
+      if (containersCache && now() - containersCache.at < ttls.containersMs) {
+        return Promise.resolve(containersCache.value);
+      }
+      if (containersInflight) return containersInflight;
+    }
+    const startedGeneration = containersGeneration;
+    const token = {};
+    let promise: Promise<DockerContainer[]>;
+    try {
+      promise = loadContainers()
+        .then((value) => {
+          const result = value ?? [];
+          if (
+            value !== null
+            && startedGeneration === containersGeneration
+            && containersInflightToken === token
+          ) {
+            containersCache = { at: now(), value: result };
+          }
+          return result;
+        })
+        .finally(() => {
+          if (containersInflightToken === token) {
+            containersInflight = null;
+            containersInflightToken = null;
+          }
+        });
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    containersInflight = promise;
+    containersInflightToken = token;
+    return promise;
+  }
+
+  function invalidateContainerCache() {
+    containersGeneration += 1;
+    containersCache = null;
+    containersInflight = null;
+    containersInflightToken = null;
+  }
+
+  return {
+    getDockerInfo: () => dockerInfoCache.get(),
+    listImages: async () => (await imagesCache.get()) ?? [],
+    listVolumes: async () => (await volumesCache.get()) ?? [],
+    listNetworks: async () => (await networksCache.get()) ?? [],
+    getSystemDf: async () => (await systemDfCache.get()) ?? [],
+    getDiskUsage: () => diskUsageCache.get(),
+    listContainers,
+    invalidateContainerCache,
+    invalidateInventoryCaches() {
+      invalidateContainerCache();
+      dockerInfoCache.invalidate();
+      imagesCache.invalidate();
+      volumesCache.invalidate();
+      networksCache.invalidate();
+      systemDfCache.invalidate();
+      diskUsageCache.invalidate();
+    },
+  };
 }
 
-function parseDf(output: string) {
-  const line = output.trim().split("\n").at(-1);
-  if (!line) return null;
-  const parts = line.split(/\s+/);
-  if (parts.length < 4) return null;
-  return {
-    total: Number(parts[1]) * 1024,
-    used: Number(parts[2]) * 1024,
-    available: Number(parts[3]) * 1024,
-  };
+const inventoryCaches = createInventoryCaches(docker, runCommand);
+
+export function getDockerInfo(): Promise<DockerInfo | null> {
+  return inventoryCaches.getDockerInfo();
+}
+
+export function invalidateContainerCache() {
+  inventoryCaches.invalidateContainerCache();
+}
+
+export function invalidateInventoryCaches() {
+  inventoryCaches.invalidateInventoryCaches();
+}
+
+export function listContainers(force = false): Promise<DockerContainer[]> {
+  return inventoryCaches.listContainers(force);
+}
+
+export function listImages(): Promise<DockerImage[]> {
+  return inventoryCaches.listImages();
+}
+
+export function listVolumes(): Promise<DockerVolume[]> {
+  return inventoryCaches.listVolumes();
+}
+
+export function listNetworks(): Promise<DockerNetwork[]> {
+  return inventoryCaches.listNetworks();
+}
+
+export function getSystemDf(): Promise<DockerDfRow[]> {
+  return inventoryCaches.getSystemDf();
+}
+
+export function getDiskUsage(): Promise<{ used: number; total: number; available: number } | null> {
+  return inventoryCaches.getDiskUsage();
 }
 
 type StatsMap = Map<string, { cpu: number; memoryUsed: number; memoryLimit: number }>;
@@ -276,9 +469,9 @@ export async function refreshStats(): Promise<void> {
   return statsRefresh;
 }
 
-export function startStatsSampler(intervalMs = 30_000) {
+export function startStatsSampler(intervalMs = 30_000, options: { refreshImmediately?: boolean } = {}) {
   if (statsTimer) return;
-  void refreshStats();
+  if (options.refreshImmediately !== false) void refreshStats();
   statsTimer = setInterval(() => {
     void refreshStats();
   }, intervalMs);

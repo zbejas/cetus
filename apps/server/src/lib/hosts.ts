@@ -14,6 +14,7 @@ import {
 import type { DockerContainer, HostInventory, HostSummary } from "@shared/types.ts";
 import { config } from "../config.ts";
 import { getRemoteHost, getRemoteInventory } from "./remote.ts";
+import type { CetusStackDescriptor } from "./cetusWorker.ts";
 
 export const LOCAL_HOST_ID = "host-local";
 
@@ -117,7 +118,7 @@ async function localMetrics() {
   };
 }
 
-export async function ensureLocalHost(): Promise<HostRow> {
+export async function ensureLocalHost(cetusStack?: CetusStackDescriptor | null): Promise<HostRow> {
   const info = await getDockerInfo();
   config.dockerDetected = Boolean(info);
   const now = new Date();
@@ -131,7 +132,13 @@ export async function ensureLocalHost(): Promise<HostRow> {
     arch: info?.architecture ?? null,
     cpus: info?.cpus ?? null,
     memory: info?.memory ?? null,
-    info: JSON.stringify({ ...(info ?? {}), cetusVersion: config.version, selfUpdateSupported: false, localAddress: config.localAddress }),
+    info: JSON.stringify({
+      ...(info ?? {}),
+      cetusVersion: config.version,
+      selfUpdateSupported: false,
+      localAddress: config.localAddress,
+      ...(cetusStack ? { cetusStack } : {}),
+    }),
     lastSeenAt: now,
   };
 

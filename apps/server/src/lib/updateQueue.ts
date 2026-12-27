@@ -8,7 +8,7 @@ import { getStackRow } from "./stacks.ts";
 import { readAutoUpdateCooldown } from "./autoUpdateState.ts";
 import { registryForImage } from "./rateLimit.ts";
 import { pendingUpdateServices, readUpdateCheck } from "./updateCheckState.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import { isCetusWorkerStack } from "./cetusWorker.ts";
 import {
   getOperation,
   manualUpdateRunConfig,
@@ -125,7 +125,7 @@ export function enqueueUpdateQueue(input: {
         continue;
       }
       const stack = getStackRow(item.stackId);
-      if (!stack || isCetusWorkerStackName(stack.name, stack.projectName)) {
+      if (!stack || isCetusWorkerStack(stack)) {
         skipped.push(item.stackId);
         continue;
       }

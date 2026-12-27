@@ -3,7 +3,7 @@ import path from "node:path";
 import { and, desc, eq, inArray, lt } from "drizzle-orm";
 import { db, runDatabaseMaintenance } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import { isCetusWorkerStack } from "./cetusWorker.ts";
 import { cronMatches, isValidCron } from "./cron.ts";
 import { checkStacksForUpdates, readUpdateCheck } from "./updateCheckState.ts";
 import { createBackup, listBackups } from "./backups.ts";
@@ -17,16 +17,23 @@ let backupsStarted = false;
 let backupTicking = false;
 let retentionStarted = false;
 
+export function isUpdateSweepEligible(row: {
+  id: string;
+  status: string;
+  name: string;
+  projectName: string;
+  cetusRole?: "manager" | "worker" | null;
+}, now = Date.now()) {
+  if (row.status === "updating") return false;
+  if (isCetusWorkerStack(row)) return false;
+  const cached = readUpdateCheck(row.id);
+  return !cached || new Date(cached.checkedAt).getTime() < now - 60 * 60 * 1_000;
+}
+
 async function runUpdateCheckSweep() {
   try {
     refreshManagerRegistryConfig();
-    const cutoff = Date.now() - 60 * 60 * 1_000;
-    const rows = db.select().from(schema.stack).all().filter((row) => {
-      if (row.status === "updating") return false;
-      if (isCetusWorkerStackName(row.name, row.projectName)) return false;
-      const cached = readUpdateCheck(row.id);
-      return !cached || new Date(cached.checkedAt).getTime() < cutoff;
-    });
+    const rows = db.select().from(schema.stack).all().filter((row) => isUpdateSweepEligible(row));
     if (!rows.length) return;
     const outcomes = await checkStacksForUpdates(rows);
     const checked = outcomes.filter((outcome) => outcome.result).length;
@@ -183,7 +190,7 @@ function pruneOrphanStackSettings(stacks: Array<typeof schema.stack.$inferSelect
       const prefix = prefixes.find((candidate) => key.startsWith(candidate));
       if (!prefix) return false;
       const stack = stackById.get(key.slice(prefix.length));
-      return !stack || isCetusWorkerStackName(stack.name, stack.projectName);
+      return !stack || isCetusWorkerStack(stack);
     });
   for (let index = 0; index < orphanKeys.length; index += 500) {
     db.delete(schema.setting)

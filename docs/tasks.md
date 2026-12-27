@@ -14,10 +14,11 @@ Task runs execute on the manager and dispatch the same operation paths used by m
 | `apps/server/src/lib/hostGroups.ts` | Group validation and host group membership used by task resolution |
 | `apps/server/src/lib/tasks.ts` | Task CRUD, group relation storage, visibility, owner resolution, preview, manual run, run history, dashboard and stack task lists, audit writes |
 | `apps/server/src/lib/taskConfig.ts` | Input validation and normalization, timezone checks, update-option bounds, group task rules, Cetus lifecycle target rejection |
-| `apps/server/src/lib/taskTargets.ts` | Live target resolution for all-stack, group, and selected tasks, availability reasons, warnings, Cetus filtering |
+| `apps/server/src/lib/taskTargets.ts` | Live target resolution for all-stack, group, and selected tasks, availability reasons, warnings, Cetus role filtering |
+| `apps/server/src/lib/cetusWorker.ts` | Shared Cetus stack identity and role classification used by task filtering |
 | `apps/server/src/lib/taskSchedule.ts` | Next-run and preview-run computation for once, interval, and cron schedules |
 | `apps/server/src/lib/taskScheduler.ts` | 15-second due-task tick, boot catch-up, missed-run records, next-run refresh |
-| `apps/server/src/lib/taskRunner.ts` | Run and target row creation, owner access resolution, operation dispatch, concurrency slots, status aggregation, recovery |
+| `apps/server/src/lib/taskRunner.ts` | Run and target row creation, owner access resolution, Cetus lifecycle recheck, operation dispatch, concurrency slots, status aggregation, recovery |
 | `apps/server/src/lib/taskMigration.ts` | Legacy schedule conversion, `tasks.migratedAt` marker, stored migration report |
 | `apps/server/src/db/sql.ts` | Idempotent `task`, `task_group`, `task_target`, `task_run`, and `task_run_target` tables and indexes |
 | `apps/server/src/db/schema.ts` | Drizzle definitions for the task tables |
@@ -71,8 +72,8 @@ Actions are fixed Compose operations. Tasks do not run shell commands, chain act
 
 - Group mode requires at least one group id or `includeUngrouped: true`; `targets` must be empty and `excludeStackIds` is allowed. Group ids are validated and stored in `task_group`; an unknown group returns `422 group_target_unknown`. All and selected modes reject group selections. Group mode does not store per-stack service overrides; update task-wide `excludeServices` still applies.
 - Down is selected-stack only. All and group modes fail validation for a down task with `422 task_down_targets_invalid`.
-- All-stack and group update tasks include the Cetus manager stack as an update target. It updates through the detached self-update helper. An indexed Cetus worker stack is also an update target and routes through the worker self-update path when the worker supports it.
-- Lifecycle tasks exclude the Cetus manager stack and Cetus worker stacks from `all` and `group` modes, reject them in `selected` mode with `task_cetus_target_forbidden`, and skip them again in the runner. Group lifecycle preview adds a `<n> Cetus stack(s) excluded from group tasks.` warning when a Cetus stack was omitted.
+- All-stack and group update tasks include the Cetus manager stack and indexed worker-role stacks as update targets. The manager stack updates through the detached self-update helper. A worker-role stack updates through the worker self-update path when the worker supports it, even when its directory or project is not named `cetus-worker`.
+- Lifecycle tasks exclude manager-role and worker-role Cetus stacks from `all` and `group` modes, reject them in `selected` mode with `task_cetus_target_forbidden`, and skip them again in the runner. Group lifecycle preview adds a `<n> Cetus stack(s) excluded from group tasks.` warning when a Cetus stack was omitted. `stack.cetus_role` identifies those stacks without relying on directory or project names.
 - A selected target can carry `services` and `excludeServices`. Update runs merge the target exclude list with the task-wide exclude list and narrow the pull to changed services. Start, stop, and restart pass the target include list to Compose and resolve excludes against the stack's current services at run time; a rule set that matches no service skips the target. Down rejects service lists.
 - A worker target is unavailable when the worker is offline. Preview shows the reason; the run creates the target row as skipped with `Worker is offline.`
 - A stack that is no longer indexed is unavailable with `Stack is no longer indexed.` and is skipped. Its saved target keeps the stack name snapshot, so preview and history still identify it.
@@ -186,15 +187,15 @@ Full request and response shapes are in [API and MCP](api.md#tasks). There are n
 
 ### Cetus lifecycle exclusion
 
-The manager stack and a worker Cetus stack must not receive lifecycle actions. Stopping or removing the manager from inside its own operation would end the process running the task. Update is different: the update runner detects the manager Compose project and starts the detached self-update helper, and a worker Cetus stack uses the worker self-update path.
+The manager stack and a worker Cetus stack must not receive lifecycle actions. Stopping or removing the manager from inside its own operation would end the process running the task. Update is different: the update runner detects the manager self identity or manager-role stack and starts the detached self-update helper, and a worker-role stack uses the worker self-update path.
 
-All-stack and group lifecycle tasks omit Cetus stacks and add a warning. Selected lifecycle targets are rejected at save time. The runner checks again so a task saved before the Cetus stack was detected cannot lifecycle-manage it later. The manager project comes from Docker self-inspection or `CETUS_SELF_PROJECT`; production fails closed for local lifecycle targets when neither identifies the manager.
+All-stack and group lifecycle tasks omit Cetus stacks and add a warning. Selected lifecycle targets are rejected at save time. The runner checks again so a task saved before the Cetus stack was detected cannot lifecycle-manage it later. The manager project comes from Docker self-inspection, the manager-role stack identity, or `CETUS_SELF_PROJECT`; production fails closed for local lifecycle targets when none identifies the manager. Worker-role stacks are classified from the host self descriptor with legacy fallbacks; see [Worker mode](worker.md).
 
 ## Gotchas & invariants
 
 - Tasks is the only schedule model for stack actions and image updates. The former fleet schedule, per-stack overrides, dashboard schedule dialog, and stack auto-update dialog are gone. Editing `settings.autoUpdate` or `cetus.json` `autoUpdate` after migration changes nothing.
 - `all`, `group`, and `selected` targets resolve at run time, not at save time. A new stack joins an all-stack task automatically, and a group task follows host group membership including hosts and stacks added later. Excluded stacks stay excluded by id until the task is edited.
-- All-stack and group update tasks intentionally include the Cetus manager and worker stacks. Do not add a blanket Cetus filter to update target resolution; lifecycle-only exclusion is the rule. Group actions are different and exclude Cetus stacks entirely.
+- All-stack and group update tasks intentionally include manager-role and worker-role Cetus stacks (`stack.cetus_role`). Do not add a blanket Cetus filter to update target resolution; lifecycle-only exclusion is the rule. Group actions are different and exclude Cetus stacks entirely by role and self identity.
 - Down is selected-stack only. It keeps volumes and stack files, but removes containers and project networks. It cannot target individual services, host groups, or Cetus lifecycle stacks.
 - Deleting a host group cascades its `task_group` rows. The task stays and keeps any remaining groups or Ungrouped selection; it does not fail or delete.
 - Restricted API keys cannot create, preview, or see all-stack or group tasks. Restricted users can own all or group tasks; runs resolve with the creator's live grants, and a missing creator resolves no targets. Tasks created by an API key or migration have no user owner and resolve without user grants.

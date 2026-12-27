@@ -13,7 +13,6 @@ import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { readAutoUpdateCooldown } from "./autoUpdateState.ts";
 import { registryForImage } from "./rateLimit.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
 import { getHostRow } from "./hosts.ts";
 import { onOperationFinished } from "./operationEvents.ts";
 import {
@@ -23,7 +22,7 @@ import {
   type UpdateRunConfig,
 } from "./operations.ts";
 import { getTaskOwnerAccess } from "./security.ts";
-import { isCetusLifecycleTarget } from "./selfInfo.ts";
+import { isCetusLifecycleStack } from "./selfInfo.ts";
 import { getServicesForStack, getStackRow, invalidateStackCache } from "./stacks.ts";
 import { isoOrNull, savedGroupIdsFromRows, savedTargetsFromRows, taskUpdateOptionsFromRow } from "./taskConfig.ts";
 import { resolveTaskTargetsDetailed } from "./taskTargets.ts";
@@ -249,7 +248,7 @@ async function processTarget(
     skipTarget(targetRow.id, "Worker is offline.");
     return;
   }
-  if (task.action !== "update" && (isCetusLifecycleTarget(stack) || isCetusWorkerStackName(stack.name, stack.projectName))) {
+  if (task.action !== "update" && isCetusLifecycleStack(stack)) {
     skipTarget(targetRow.id, "Cetus lifecycle stacks cannot run lifecycle tasks.");
     return;
   }

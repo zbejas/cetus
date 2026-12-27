@@ -97,6 +97,7 @@ export const stack = sqliteTable("stack", {
   dir: text("dir").notNull(),
   composeFile: text("compose_file").notNull().default("compose.yaml"),
   projectName: text("project_name").notNull(),
+  cetusRole: text("cetus_role").$type<"manager" | "worker">(),
   status: text("status").$type<"running" | "partial" | "stopped" | "created" | "error" | "unknown" | "updating">().notNull().default("unknown"),
   displayName: text("display_name"),
   description: text("description"),

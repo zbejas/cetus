@@ -88,8 +88,13 @@ function migrateHostGroupColumns() {
   sqlite.exec("CREATE INDEX IF NOT EXISTS host_group_idx ON host(group_id);");
 }
 
+function migrateStackCetusRole() {
+  addColumnIfMissing("stack", "cetus_role", "TEXT");
+}
+
 migrateTaskTargetSnapshot();
 migrateHostGroupColumns();
+migrateStackCetusRole();
 sqlite.exec("DELETE FROM task_target WHERE NOT EXISTS (SELECT 1 FROM task t WHERE t.id = task_target.task_id);");
 
 const foreignKeyViolations = sqlite.query("PRAGMA foreign_key_check").all();
