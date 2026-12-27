@@ -320,6 +320,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ groupId }),
     }),
+  renameHost: (hostId: string, name: string) =>
+    request<HostSummary>(`/api/hosts/${encodeURIComponent(hostId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
   logSources: () => request<LogSource[]>("/api/logs/sources"),
   enrollHost: (name: string, groupId?: string | null) =>
     request<{ token: string; managerUrl: string; expiresAt: string }>("/api/hosts/enroll", {

@@ -251,6 +251,7 @@ The response includes `changed`, `reindexRequired`, and the normalized settings 
 - Port, bind address, data directory, database path, and secret files are bootstrap-only.
 - Worker cadence variables `CETUS_WORKER_SNAPSHOT_MS` and `CETUS_WORKER_STATS_MS` are read when the worker starts. Restart the worker to apply changes.
 - User passwords, API keys, hosts, stacks, host groups, operations, and audit rows already live in SQLite.
+- Host renames apply immediately. Existing host ids and slugs stay unchanged.
 
 ## Related docs
 

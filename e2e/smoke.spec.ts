@@ -10,6 +10,8 @@ const E2E_GROUP_PREFIXES = [
   "E2E Registry Group ",
   "E2E Registry Dialog ",
   "E2E Key Group ",
+  "E2E Rename Group ",
+  "E2E Rename Restricted ",
 ];
 
 type HostGroupRow = {
@@ -1235,6 +1237,348 @@ test("scopes an API key to a host group and resolves membership live", async ({ 
     }
     if (groupId) await deleteGroupById(page.request, groupId);
     await deleteGroupsByName(page.request, [groupName]);
+    await cleanupE2EGroups(page.request);
+  }
+});
+
+test("enrollment names are manager-owned and snippets omit CETUS_WORKER_NAME", async ({ page }) => {
+  test.setTimeout(90_000);
+  await login(page);
+  const stamp = Date.now();
+  const trimmedName = `e2e-enroll-${stamp}`;
+  const editedName = `e2e-enroll-edited-${stamp}`;
+  const patternConsoleErrors: string[] = [];
+  page.on("console", (message) => {
+    const text = message.text();
+    if (/invalid regular expression|syntaxerror|pattern/i.test(text)) patternConsoleErrors.push(text);
+  });
+  await page.goto("/hosts/enroll");
+  await expect(page.getByRole("heading", { name: "Add a worker" })).toBeVisible();
+  await expect(page.getByText("Saved on the enrollment token")).toBeVisible();
+  const nameInput = page.getByLabel("Worker name");
+  await expect(nameInput).toHaveAttribute("required", "");
+  const pattern = await nameInput.getAttribute("pattern");
+  expect(pattern).toBeTruthy();
+  const validPattern = await nameInput.evaluate((element) => {
+    const raw = element.getAttribute("pattern") ?? "";
+    try {
+      new RegExp(raw, "v");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  expect(validPattern).toBe(true);
+  await nameInput.fill("invalid name");
+  expect(await nameInput.evaluate((element) => (element as HTMLInputElement).validity.patternMismatch)).toBe(true);
+  await nameInput.fill(trimmedName);
+  expect(await nameInput.evaluate((element) => (element as HTMLInputElement).validity.patternMismatch)).toBe(false);
+
+  const enrollResponsePromise = page.waitForResponse((response) =>
+    response.url().endsWith("/api/hosts/enroll") && response.request().method() === "POST"
+  );
+  await page.getByRole("button", { name: "Create enrollment token" }).click();
+  const enrollResponse = await enrollResponsePromise;
+  expect(enrollResponse.status()).toBe(200);
+  const created = await enrollResponse.json() as { token: string };
+  await expect(page.getByText("ready", { exact: true })).toBeVisible();
+  await expect(page.getByText(`Worker name: ${trimmedName}`)).toBeVisible();
+  await expect(page.getByText("Host group: Ungrouped")).toBeVisible();
+  const snippets = page.locator("pre");
+  await expect(snippets).toHaveCount(2);
+  const snippetsBeforeEdit = await snippets.allTextContents();
+  expect(snippetsBeforeEdit[0]).toContain(`CETUS_ENROLL_TOKEN=${created.token}`);
+  expect(snippetsBeforeEdit[1]).toContain(`CETUS_ENROLL_TOKEN: ${created.token}`);
+  for (const text of snippetsBeforeEdit) {
+    expect(text).not.toContain("CETUS_WORKER_NAME");
+    expect(text).not.toContain(trimmedName);
+  }
+
+  await nameInput.fill(editedName);
+  await expect(page.getByText(`Worker name: ${trimmedName}`)).toBeVisible();
+  await expect(page.getByText(`Host group: Ungrouped`)).toBeVisible();
+  await expect(page.getByRole("alert").filter({
+    hasText: `The current token is bound to ${trimmedName}. Create a new token to use ${editedName}.`,
+  })).toBeVisible();
+  await expect(page.getByRole("alert").filter({
+    hasText: `This token is still bound to ${trimmedName}. Create a new token to use ${editedName}.`,
+  })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create new token" })).toBeVisible();
+  const snippetsAfterEdit = await snippets.allTextContents();
+  expect(snippetsAfterEdit).toEqual(snippetsBeforeEdit);
+  for (const text of snippetsAfterEdit) {
+    expect(text).toContain("CETUS_ENROLL_TOKEN");
+    expect(text).not.toContain("CETUS_WORKER_NAME");
+  }
+  expect(patternConsoleErrors).toEqual([]);
+
+  const openapiResponse = await page.request.get("/api/openapi.json");
+  expect(openapiResponse.status()).toBe(200);
+  const openapi = await openapiResponse.json() as {
+    paths: Record<string, {
+      post?: { requestBody?: { content?: Record<string, { schema?: { required?: string[]; properties?: Record<string, unknown> } }> } };
+      patch?: { requestBody?: { content?: Record<string, { schema?: { required?: string[]; properties?: Record<string, unknown> } }> } };
+    }>;
+  };
+  const enrollSchema = openapi.paths["/api/hosts/enroll"]?.post?.requestBody?.content?.["application/json"]?.schema;
+  expect(enrollSchema?.required).toEqual(["name"]);
+  expect(enrollSchema?.properties).toEqual({
+    name: { type: "string" },
+    groupId: { type: ["string", "null"] },
+  });
+  const patchSchema = openapi.paths["/api/hosts/{id}"]?.patch?.requestBody?.content?.["application/json"]?.schema;
+  expect(patchSchema?.required).toBeUndefined();
+  expect(patchSchema?.properties).toEqual({
+    name: { type: "string" },
+    groupId: { type: ["string", "null"] },
+  });
+
+  const missingBody = await page.request.post("/api/hosts/enroll");
+  expect(missingBody.status()).toBe(422);
+  expect((await missingBody.json() as { code: string }).code).toBe("validation_error");
+  for (const data of [{}, { name: 42 }, { name: null }, { name: ["bad"] }]) {
+    const invalid = await page.request.post("/api/hosts/enroll", { data });
+    expect(invalid.status()).toBe(422);
+    expect((await invalid.json() as { code: string }).code).toBe("validation_error");
+  }
+  for (const [index, groupId] of [["x"], []].entries()) {
+    const invalid = await page.request.post("/api/hosts/enroll", {
+      data: { name: `e2e-enroll-invalid-${stamp}-${index}`, groupId },
+    });
+    expect(invalid.status()).toBe(422);
+    expect((await invalid.json() as { code: string }).code).toBe("validation_error");
+  }
+  for (const name of ["   ", "x".repeat(81), "bad\nname", "bad\tname", "bad\u0000name"]) {
+    const invalid = await page.request.post("/api/hosts/enroll", { data: { name } });
+    expect(invalid.status()).toBe(422);
+    expect((await invalid.json() as { code: string }).code).toBe("host_name_invalid");
+  }
+
+  const apiName = `e2e-enroll-api-${stamp}`;
+  const enroll = await page.request.post("/api/hosts/enroll", { data: { name: `  ${apiName}  ` } });
+  expect(enroll.status()).toBe(200);
+  const audit = await page.request.get("/api/audit?limit=100");
+  const entries = await audit.json() as Array<{ action: string; metadata?: Record<string, unknown> | null }>;
+  expect(entries.some((entry) => entry.action === "host.enroll" && entry.metadata?.name === apiName)).toBe(true);
+});
+
+test("renames hosts from Hosts and HostDetail, validates PATCH, and exposes MCP rename_host", async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  const originalResponse = await page.request.get(`/api/hosts/${LOCAL_HOST_ID}`);
+  expect(originalResponse.status()).toBe(200);
+  const original = await originalResponse.json() as { name: string; slug: string; groupId: string | null };
+  const stamp = Date.now();
+  const suffix = `e2e-rename-${stamp}`;
+  const groupName = `E2E Rename Group ${stamp}`;
+  let groupId: string | null = null;
+  let keyId: string | null = null;
+  let restrictedGroupId: string | null = null;
+  let restrictedKeyId: string | null = null;
+  try {
+    const auditBefore = await (await page.request.get("/api/audit?limit=200")).json() as Array<{
+      action: string;
+      resourceId?: string | null;
+    }>;
+    const baselineRenames = auditBefore.filter((entry) =>
+      entry.action === "host.rename" && entry.resourceId === LOCAL_HOST_ID
+    ).length;
+
+    const groupResponse = await page.request.post("/api/host-groups", {
+      data: { name: groupName, color: "iris" },
+    });
+    expect(groupResponse.status()).toBe(200);
+    groupId = (await groupResponse.json() as HostGroupRow).id;
+    const assign = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data: { groupId } });
+    expect(assign.status()).toBe(200);
+    expect((await assign.json() as { groupId: string | null }).groupId).toBe(groupId);
+
+    for (const badGroupId of [[groupId], []]) {
+      const invalidEnroll = await page.request.post("/api/hosts/enroll", {
+        data: { name: `${suffix}-enroll-invalid`, groupId: badGroupId },
+      });
+      expect(invalidEnroll.status()).toBe(422);
+      expect((await invalidEnroll.json() as { code: string }).code).toBe("validation_error");
+    }
+    const validEnroll = await page.request.post("/api/hosts/enroll", {
+      data: { name: `  ${suffix}-enrolled  `, groupId },
+    });
+    expect(validEnroll.status()).toBe(200);
+
+    for (const data of [
+      { groupId: [groupId] },
+      { groupId: [] },
+      { name: 42 },
+      { name: null },
+      { name: ["bad"] },
+    ]) {
+      const invalid = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data });
+      expect(invalid.status()).toBe(422);
+      expect((await invalid.json() as { code: string }).code).toBe("validation_error");
+    }
+    const atomicInvalid = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, {
+      data: { name: `${suffix}-atomic`, groupId: [groupId] },
+    });
+    expect(atomicInvalid.status()).toBe(422);
+    expect((await atomicInvalid.json() as { code: string }).code).toBe("validation_error");
+
+    const blank = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, {
+      data: { name: "   ", groupId: null },
+    });
+    expect(blank.status()).toBe(422);
+    expect((await blank.json() as { code: string }).code).toBe("host_name_invalid");
+    const overlong = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, {
+      data: { name: "x".repeat(81), groupId: null },
+    });
+    expect(overlong.status()).toBe(422);
+    expect((await overlong.json() as { code: string }).code).toBe("host_name_invalid");
+    const newline = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, {
+      data: { name: "bad\nname", groupId: null },
+    });
+    expect(newline.status()).toBe(422);
+    expect((await newline.json() as { code: string }).code).toBe("host_name_invalid");
+    const empty = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data: {} });
+    expect(empty.status()).toBe(422);
+    expect((await empty.json() as { code: string }).code).toBe("host_update_invalid");
+    const unchanged = await (await page.request.get(`/api/hosts/${LOCAL_HOST_ID}`)).json() as {
+      name: string;
+      slug: string;
+      groupId: string | null;
+    };
+    expect(unchanged.name).toBe(original.name);
+    expect(unchanged.slug).toBe(original.slug);
+    expect(unchanged.groupId).toBe(groupId);
+
+    const apiName = `${suffix}-api`;
+    const renamed = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, {
+      data: { name: `  ${apiName}  ` },
+    });
+    expect(renamed.status()).toBe(200);
+    const renamedHost = await renamed.json() as { name: string; slug: string; groupId: string | null };
+    expect(renamedHost.name).toBe(apiName);
+    expect(renamedHost.slug).toBe(original.slug);
+    expect(renamedHost.groupId).toBe(groupId);
+
+    let audit = await (await page.request.get("/api/audit?limit=200")).json() as Array<{
+      action: string;
+      resourceId?: string | null;
+      metadata?: Record<string, unknown> | null;
+    }>;
+    let renames = audit.filter((entry) =>
+      entry.action === "host.rename" && entry.resourceId === LOCAL_HOST_ID
+    );
+    expect(renames.length).toBe(baselineRenames + 1);
+    const renameEntry = renames.find((entry) => entry.metadata?.name === apiName);
+    expect(renameEntry?.metadata?.previousName).toBe(original.name);
+
+    const same = await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data: { name: apiName } });
+    expect(same.status()).toBe(200);
+    audit = await (await page.request.get("/api/audit?limit=200")).json();
+    renames = audit.filter((entry) =>
+      entry.action === "host.rename" && entry.resourceId === LOCAL_HOST_ID
+    );
+    expect(renames.length).toBe(baselineRenames + 1);
+
+    const uiName = `${suffix}-ui`;
+    await page.goto("/hosts");
+    await expect(page.getByRole("heading", { name: /^hosts$/i }).first()).toBeVisible();
+    await page.getByRole("button", { name: `Rename ${apiName}`, exact: true }).click();
+    const hostsDialog = page.getByRole("dialog", { name: "Rename host" });
+    await expect(hostsDialog).toBeVisible();
+    await expect(hostsDialog.getByLabel("Host name")).toHaveValue(apiName);
+    await hostsDialog.getByLabel("Host name").fill("   ");
+    await hostsDialog.getByRole("button", { name: "Rename host", exact: true }).click();
+    await expect(hostsDialog.getByRole("alert")).toContainText("Host name is required");
+    await hostsDialog.getByLabel("Host name").fill(uiName);
+    await hostsDialog.getByRole("button", { name: "Rename host", exact: true }).click();
+    await expect(page.getByText(`${apiName} is now ${uiName}.`)).toBeVisible();
+    await expect(page.locator(".host-card").filter({ hasText: uiName }).first()).toBeVisible();
+
+    const detailName = `${suffix}-detail`;
+    await page.goto(`/hosts/${LOCAL_HOST_ID}`);
+    await expect(page.getByRole("heading", { name: uiName, level: 2 })).toBeVisible();
+    await page.getByRole("button", { name: `Rename ${uiName}`, exact: true }).click();
+    const detailDialog = page.getByRole("dialog", { name: "Rename host" });
+    await detailDialog.getByLabel("Host name").fill(detailName);
+    await detailDialog.getByRole("button", { name: "Rename host", exact: true }).click();
+    await expect(page.getByText(`${uiName} is now ${detailName}.`)).toBeVisible();
+    await expect(page.getByRole("heading", { name: detailName, level: 2 })).toBeVisible();
+
+    const keyResponse = await page.request.post("/api/keys", {
+      data: {
+        name: `e2e-rename-key-${stamp}`,
+        scopes: ["mcp:read", "mcp:write", "hosts:read", "hosts:write"],
+      },
+    });
+    expect(keyResponse.status()).toBe(200);
+    const key = await keyResponse.json() as { summary: { id: string }; secret: string };
+    keyId = key.summary.id;
+    const mcpName = `${suffix}-mcp`;
+    const mcpResponse = await page.request.post("/mcp", {
+      headers: { Authorization: `Bearer ${key.secret}` },
+      data: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "rename_host", arguments: { hostId: LOCAL_HOST_ID, name: mcpName } },
+      },
+    });
+    expect(mcpResponse.status()).toBe(200);
+    const mcpPayload = await mcpResponse.json() as {
+      result?: {
+        isError?: boolean;
+        content?: Array<{ text?: string }>;
+        structuredContent?: { result?: { name?: string; slug?: string } };
+      };
+    };
+    expect(mcpPayload.result?.isError).toBeFalsy();
+    const mcpResult = mcpPayload.result?.structuredContent?.result
+      ?? JSON.parse(mcpPayload.result?.content?.[0]?.text ?? "{}");
+    expect(mcpResult.name).toBe(mcpName);
+    expect(mcpResult.slug).toBe(original.slug);
+    const afterMcp = await (await page.request.get(`/api/hosts/${LOCAL_HOST_ID}`)).json() as { name: string };
+    expect(afterMcp.name).toBe(mcpName);
+
+    const restrictedGroupResponse = await page.request.post("/api/host-groups", {
+      data: { name: `E2E Rename Restricted ${stamp}`, color: "kelp" },
+    });
+    expect(restrictedGroupResponse.status()).toBe(200);
+    restrictedGroupId = (await restrictedGroupResponse.json() as HostGroupRow).id;
+    const restrictedKeyResponse = await page.request.post("/api/keys", {
+      data: {
+        name: `e2e-rename-restricted-${stamp}`,
+        scopes: ["mcp:read", "mcp:write", "hosts:read", "hosts:write"],
+        groupIds: [restrictedGroupId],
+      },
+    });
+    expect(restrictedKeyResponse.status()).toBe(200);
+    const restrictedKey = await restrictedKeyResponse.json() as { summary: { id: string }; secret: string };
+    restrictedKeyId = restrictedKey.summary.id;
+    const restrictedCall = await page.request.post("/mcp", {
+      headers: { Authorization: `Bearer ${restrictedKey.secret}` },
+      data: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "rename_host", arguments: { hostId: LOCAL_HOST_ID, name: "denied" } },
+      },
+    });
+    const restrictedPayload = await restrictedCall.json() as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(restrictedPayload.result?.isError).toBe(true);
+    expect(restrictedPayload.result?.content?.[0]?.text ?? "").toContain("restricted");
+  } finally {
+    await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data: { name: original.name } }).catch(() => null);
+    for (const id of [keyId, restrictedKeyId]) {
+      if (!id) continue;
+      await page.request.delete(`/api/keys/${id}`).catch(() => null);
+      await page.request.delete(`/api/keys/${id}/permanent`).catch(() => null);
+    }
+    if (groupId) await deleteGroupById(page.request, groupId);
+    if (restrictedGroupId) await deleteGroupById(page.request, restrictedGroupId);
+    await deleteGroupsByName(page.request, [groupName, `E2E Rename Restricted ${stamp}`]);
+    await page.request.patch(`/api/hosts/${LOCAL_HOST_ID}`, { data: { groupId: original.groupId } }).catch(() => null);
     await cleanupE2EGroups(page.request);
   }
 });

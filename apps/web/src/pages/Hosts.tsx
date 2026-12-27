@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ChevronRight, Container, Cpu, FolderKanban, HardDrive, Images, Layers, Plus, RefreshCw, Server } from "lucide-react";
+import { ChevronRight, Container, Cpu, FolderKanban, HardDrive, Images, Layers, Pencil, Plus, RefreshCw, Server } from "lucide-react";
 import type { HostGroupSummary, HostSummary } from "@shared/types";
 import { ApiError, can, scopeReason } from "../lib/api";
 import {
@@ -18,6 +18,7 @@ import { StatusDot } from "../components/Status";
 import { useToast } from "../components/Toast";
 import { GroupColorDot, GroupSectionHeader, groupInfo, type GroupHeaderInfo } from "../components/HostGroups";
 import { HostGroupsDialog } from "../components/HostGroupsDialog";
+import { RenameHostDialog } from "../components/RenameHostDialog";
 import { formatBytes, relativeTime } from "../lib/format";
 
 export function HostsPage() {
@@ -34,9 +35,11 @@ export function HostsPage() {
   const online = list.filter((host) => host.status === "online").length;
   const canUpdate = can(me.data?.actor.scopes, "updates:apply");
   const canAssign = can(me.data?.actor.scopes, "hosts:write");
+  const canRename = can(me.data?.actor.scopes, "hosts:write");
   const [updateTarget, setUpdateTarget] = useState<HostSummary | null>(null);
   const [updateAllOpen, setUpdateAllOpen] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<HostSummary | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>(uiPrefs.collapsedHostGroups);
 
   useEffect(() => {
@@ -148,11 +151,13 @@ export function HostsPage() {
         groups={namedGroups}
         canUpdate={canUpdate}
         canAssign={canAssign}
+        canRename={canRename}
         updating={updateWorker.isPending && updateWorker.variables === host.id}
         updateBusy={updateWorker.isPending}
         assignPending={assignHostGroup.isPending && assignHostGroup.variables?.hostId === host.id}
         onUpdate={setUpdateTarget}
         onAssignGroup={(target, groupId) => void assignHostToGroup(target, groupId)}
+        onRename={setRenameTarget}
       />
     );
   }
@@ -251,6 +256,7 @@ export function HostsPage() {
       )}
 
       <HostGroupsDialog open={groupsOpen} onClose={() => setGroupsOpen(false)} />
+      <RenameHostDialog host={renameTarget} onClose={() => setRenameTarget(null)} />
 
       <Dialog
         open={updateTarget !== null}
@@ -322,21 +328,25 @@ function HostCard({
   groups,
   canUpdate,
   canAssign,
+  canRename,
   updating,
   updateBusy,
   assignPending,
   onUpdate,
   onAssignGroup,
+  onRename,
 }: {
   host: HostSummary;
   groups: HostGroupSummary[];
   canUpdate: boolean;
   canAssign: boolean;
+  canRename: boolean;
   updating: boolean;
   updateBusy: boolean;
   assignPending: boolean;
   onUpdate: (host: HostSummary) => void;
   onAssignGroup: (host: HostSummary, groupId: string) => void;
+  onRename: (host: HostSummary) => void;
 }) {
   const memoryPercent = host.memory && host.memoryUsed !== null
     ? Math.min(100, (host.memoryUsed / host.memory) * 100)
@@ -436,6 +446,23 @@ function HostCard({
                 <option value={missingGroupOption.id}>{missingGroupOption.name}</option>
               ) : null}
             </select>
+          </span>
+        ) : null}
+        {canRename ? (
+          <span
+            className="host-card-action"
+            onClick={(event) => event.stopPropagation()}
+            style={{ display: "inline-flex", alignItems: "center" }}
+          >
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onRename(host)}
+              aria-label={`Rename ${host.name}`}
+              title={`Rename ${host.name}`}
+            >
+              <Pencil size={12} /> Rename
+            </Button>
           </span>
         ) : null}
         {host.workerUpdateAvailable ? (

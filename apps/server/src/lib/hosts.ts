@@ -15,8 +15,41 @@ import type { DockerContainer, HostInventory, HostSummary } from "@shared/types.
 import { config } from "../config.ts";
 import { getRemoteHost, getRemoteInventory } from "./remote.ts";
 import type { CetusStackDescriptor } from "./cetusWorker.ts";
+import { ApiError } from "./errors.ts";
 
 export const LOCAL_HOST_ID = "host-local";
+
+const HOST_NAME_MAX_LENGTH = 80;
+const HOST_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+export function normalizeHostName(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new ApiError(422, "host_name_invalid", "Host name is required.");
+  }
+  const name = value.trim();
+  if (name.length < 1) {
+    throw new ApiError(422, "host_name_invalid", "Host name is required.");
+  }
+  if (name.length > HOST_NAME_MAX_LENGTH) {
+    throw new ApiError(422, "host_name_invalid", "Host name must be between 1 and 80 characters.");
+  }
+  if (HOST_NAME_CONTROL_CHARS.test(name)) {
+    throw new ApiError(422, "host_name_invalid", "Host name cannot contain control characters or newlines.");
+  }
+  return name;
+}
+
+export function hostNameOrNull(value: unknown): string | null {
+  try {
+    return normalizeHostName(value);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEnrollmentHostName(tokenName: unknown, helloName: unknown): string {
+  return hostNameOrNull(tokenName) ?? hostNameOrNull(helloName) ?? "worker";
+}
 
 type HostRow = typeof schema.host.$inferSelect;
 
@@ -123,8 +156,6 @@ export async function ensureLocalHost(cetusStack?: CetusStackDescriptor | null):
   config.dockerDetected = Boolean(info);
   const now = new Date();
   const values = {
-    name: "core",
-    slug: "core",
     kind: "local" as const,
     status: (info ? "online" : "offline") as "online" | "offline",
     dockerVersion: info?.serverVersion ?? null,
@@ -150,6 +181,8 @@ export async function ensureLocalHost(cetusStack?: CetusStackDescriptor | null):
 
   db.insert(schema.host).values({
     id: LOCAL_HOST_ID,
+    name: "core",
+    slug: "core",
     ...values,
     labels: "{}",
     createdAt: now,
@@ -160,6 +193,18 @@ export async function ensureLocalHost(cetusStack?: CetusStackDescriptor | null):
 
 export function getHostRow(id: string): HostRow | null {
   return db.select().from(schema.host).where(eq(schema.host.id, id)).get() ?? null;
+}
+
+export async function renameHost(hostId: string, name: unknown): Promise<HostSummary> {
+  const row = getHostRow(hostId);
+  if (!row) throw new ApiError(404, "host_not_found", "Host not found.");
+  const nextName = normalizeHostName(name);
+  if (nextName !== row.name) {
+    db.update(schema.host).set({ name: nextName }).where(eq(schema.host.id, hostId)).run();
+  }
+  const summary = await getHostSummary(hostId);
+  if (!summary) throw new ApiError(404, "host_not_found", "Host not found.");
+  return summary;
 }
 
 export function listHostRows(): HostRow[] {

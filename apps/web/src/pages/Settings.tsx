@@ -235,6 +235,7 @@ const MCP_TOOLS: { name: string; mode: "read" | "write"; scopes: string; descrip
   { name: "list_hosts", mode: "read", scopes: "hosts:read", description: "List managed hosts and their status." },
   { name: "get_host", mode: "read", scopes: "hosts:read", description: "Get one host with Docker info, resources, and counters." },
   { name: "get_host_inventory", mode: "read", scopes: "hosts:read", description: "Get containers, images, volumes, networks, disk, and Docker info." },
+  { name: "rename_host", mode: "write", scopes: "mcp:write + hosts:write", description: "Rename a host; the slug stays stable." },
   { name: "list_containers", mode: "read", scopes: "containers:read", description: "List containers across visible hosts, or on one host." },
   { name: "get_container_logs", mode: "read", scopes: "logs:read", description: "Read recent logs for one container." },
   { name: "list_stacks", mode: "read", scopes: "stacks:read", description: "List Compose stacks across the fleet." },

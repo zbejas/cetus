@@ -46,7 +46,16 @@ import { parseWorkerCadence } from "./lib/workerCadence.ts";
 
 const managerUrl = process.env.CETUS_MANAGER_URL ?? "ws://127.0.0.1:3000/api/ws/worker";
 const enrollToken = process.env.CETUS_ENROLL_TOKEN;
-const workerName = process.env.CETUS_WORKER_NAME ?? `worker-${crypto.randomUUID().slice(0, 6)}`;
+
+function resolveWorkerName() {
+  const configured = process.env.CETUS_WORKER_NAME?.trim();
+  if (configured && configured.length <= 80 && !/[\u0000-\u001f\u007f]/.test(configured)) {
+    return configured;
+  }
+  return `worker-${crypto.randomUUID().slice(0, 6)}`;
+}
+
+let workerName = resolveWorkerName();
 const stacksDir = path.resolve(process.env.CETUS_WORKER_STACKS_DIR ?? "/opt/stacks");
 const dataDir = path.resolve(process.env.CETUS_WORKER_DATA_DIR ?? "./data-worker");
 const trashDir = path.join(dataDir, "trash");
@@ -995,6 +1004,8 @@ function connect() {
     if (message.type === "enrolled") {
       enrolled = true;
       hostId = message.hostId;
+      const enrolledName = typeof message.name === "string" ? message.name.trim() : "";
+      if (enrolledName) workerName = enrolledName;
       if (message.secret) {
         secret = message.secret;
         saveCredential({ hostId: message.hostId, secret: message.secret });

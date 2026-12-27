@@ -117,7 +117,7 @@ The manager is the only public HTTP surface. A worker opens one outbound WebSock
 | Invite flow | `/api/invites/:token`, `/api/invites/:token/accept`; public |
 | Signed-in session | `/api/me`, `/api/preferences` (palette and UI preferences) |
 | Fleet API | `/api/dashboard`, `/api/hosts*`, `/api/stacks*`, `/api/operations*`, `/api/audit*` |
-| Host groups | `/api/host-groups*`, `PATCH /api/hosts/:id`, `POST /api/host-groups/:id/actions` |
+| Hosts and groups | `/api/host-groups*`, `PATCH /api/hosts/:id` (rename or group assignment), `POST /api/host-groups/:id/actions` |
 | Tasks | `/api/tasks*`; task CRUD with all, group, and selected targets, preview, manual run, enable, and run history |
 | Logs | `/api/logs/sources`, `/api/containers/:id/logs*`, `/api/stacks/:id/logs*` |
 | Access and settings | `/api/keys*`, `/api/users*` (including `PUT /api/users/:id/grants`), `/api/invites*`, `/api/settings*`, `/api/notifications*`, `/api/backups*` |
@@ -134,7 +134,7 @@ Most API requests resolve an actor from a session cookie or an API key, check th
 |---|---|
 | Stack files under `CETUS_STACKS_DIR` | Compose YAML, optional `.env`, optional `cetus.json`, `.cetus/snapshots/` |
 | SQLite `host_group` | Host group name, color, position, and order |
-| SQLite `host`, `stack`, `snapshot` | Host group assignment, host self descriptor in `host.info.cetusStack`, stack index, `stack.cetus_role` (`manager`, `worker`, or null), metadata, and snapshots |
+| SQLite `host`, `stack`, `snapshot` | Manager-owned host display name, stable host slug, host group assignment, host self descriptor in `host.info.cetusStack`, stack index, `stack.cetus_role` (`manager`, `worker`, or null), metadata, and snapshots |
 | SQLite `operation`, `audit_log` | Operation output and audit history |
 | SQLite `task`, `task_group`, `task_target`, `task_run`, `task_run_target` | Task definitions, group and selected targets, run status, and operation links |
 | SQLite `user`, `session`, `account`, `verification` | better-auth identity and sessions |
@@ -175,7 +175,7 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 
 ### Workers
 
-The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. The manager answers with `enrolled`, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, update checks, updates, and log requests. Task runs use the existing compose and update messages; there is no task-specific worker message.
+The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. On token enrollment the manager uses the normalized token name, then a valid `hello.name`, then `worker`; resumed connections and snapshots always use the stored host name. The manager answers with `enrolled`, including the manager-owned host name, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, update checks, updates, and log requests. Task runs use the existing compose and update messages; there is no task-specific worker message.
 
 Host groups are manager-side metadata only. An enrollment token may store an optional `groupId` that is applied when the host connects if the group still exists; no worker protocol message changes. Remote stacks inherit the host's group in unified views. Moving a host between groups or deleting a group resyncs registry auth with connected workers.
 
@@ -206,9 +206,9 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 | `/stacks` | Stack list with Grouped/Flat toggle, group filter, group search, and scan |
 | `/stacks/:stackId` | Stack cockpit, compose editor, services, logs, snapshots |
 | `/logs` | Fleet log workspace, including `?container=<id>&host=<hostId>` deep links |
-| `/hosts` | Host list grouped by host group, card group assignment, and Manage groups |
-| `/hosts/enroll` | Worker enrollment with an optional host group |
-| `/hosts/:hostId` | Host detail, inventory, and group assignment |
+| `/hosts` | Host list grouped by host group, card rename and group assignment, and Manage groups |
+| `/hosts/enroll` | Worker enrollment with a required manager-owned name and optional host group |
+| `/hosts/:hostId` | Host detail, rename, inventory, and group assignment |
 | `/tasks` | Task list, group target editor, run history, migration report |
 | `/activity` | Operations and audit |
 | `/settings` | Instance, appearance, registry credentials, access with user grants, authentication, mail, notifications, API keys with group targets, audit, backup |
@@ -231,6 +231,7 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 - The server serves `dist/web`. Without a web build, `/` returns `503` while the API stays available.
 - Tasks is the only schedule model for stack actions and image updates. Legacy `settings.autoUpdate` and `cetus.json` `autoUpdate` values are ignored after the one-time migration. Do not add a second scheduler or per-stack schedule path for stacks.
 - All-stack and group tasks resolve at run time, so new stacks join without editing the task. Update tasks include the Cetus manager and worker stacks through self-update; lifecycle tasks exclude Cetus stacks. See [Tasks](tasks.md).
+- Host display names are manager-owned after enrollment. Rename from the UI, `PATCH /api/hosts/:id`, or MCP `rename_host`; the slug stays stable, duplicate names are allowed, and `CETUS_WORKER_NAME` is only an optional legacy fallback. Local stack sync preserves an existing local host name and slug. See [API and MCP](api.md#host-names).
 - Host groups are manager-side only: one group per host including the local manager, Ungrouped as a fallback, and no worker protocol or host file change. Deleting a group strips references from keys, registry credentials, and grants and cascades `task_group` rows; it never deletes hosts or stacks. Moving hosts or deleting groups resyncs registry auth. See [Host groups](host-groups.md).
 - API key host access is the union of explicit hosts and current group hosts while stack targets remain an AND restriction. User grants are a union allow-list that restricts only when present; admins bypass grants and `grants:write` is admin-only. Restricted keys cannot see or create all-stack or group tasks; task runs resolve with the creator's live grants and a missing creator resolves no targets.
 - Down tasks are selected-stack only. Group actions exclude Cetus stacks, and group action stop requires an extra confirmation in the UI.

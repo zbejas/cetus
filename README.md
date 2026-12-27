@@ -77,7 +77,7 @@ Or download the latest `manager.yaml` from [Releases](https://github.com/zbejas/
 
 ## Worker mode
 
-Workers dial out over one WebSocket. No inbound ports. Create a token on **Hosts > Add worker**, then run `compose/worker.yaml` with `CETUS_MANAGER_URL` and `CETUS_ENROLL_TOKEN`. See [Worker mode](docs/worker.md) for the protocol and limits.
+Workers dial out over one WebSocket. No inbound ports. Name the host and create a token on **Hosts > Add worker**, then run `compose/worker.yaml` with `CETUS_MANAGER_URL` and `CETUS_ENROLL_TOKEN`. The host name can be renamed later from Hosts. See [Worker mode](docs/worker.md) for the protocol and limits.
 
 ## Docs
 
