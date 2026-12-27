@@ -2526,6 +2526,8 @@ a {
 }
 
 .dialog[open] {
+  display: flex;
+  flex-direction: column;
   animation: dialog-in 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -2539,6 +2541,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex: none;
   padding: 16px 18px;
   border-bottom: 1px solid var(--border);
 }
@@ -2554,15 +2557,17 @@ a {
 }
 
 .dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 18px;
   overflow: auto;
-  max-height: calc(86dvh - 132px);
 }
 
 .dialog-footer {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  flex: none;
   padding: 12px 18px;
   border-top: 1px solid var(--border);
   background: var(--surface-2);
