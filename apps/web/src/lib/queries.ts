@@ -1,11 +1,20 @@
+import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type UserUpdateInput } from "./api";
-import type { RegistryCredentialInput, StackMetadata } from "@shared/types";
+import { api, type HostGroupAction, type MeResponse, type UserGrantsInput, type UserUpdateInput } from "./api";
+import { DEFAULT_USER_UI_PREFERENCES } from "@shared/types";
+import type {
+  HostGroupInput,
+  RegistryCredentialInput,
+  StackMetadata,
+  UserUiPreferences,
+} from "@shared/types";
 import type { TaskInput } from "@shared/tasks";
 
 export const queryKeys = {
   me: ["me"] as const,
   dashboard: ["dashboard"] as const,
+  hostGroups: ["host-groups"] as const,
+  hostGroupImpact: (id: string) => ["host-group-impact", id] as const,
   hosts: ["hosts"] as const,
   host: (id: string) => ["host", id] as const,
   inventory: (id: string) => ["inventory", id] as const,
@@ -34,11 +43,12 @@ export function useMe() {
   return useQuery({ queryKey: queryKeys.me, queryFn: api.me, retry: false, staleTime: 30_000 });
 }
 
-export function useLogSources() {
+export function useLogSources(enabled = true) {
   return useQuery({
     queryKey: ["log-sources"],
     queryFn: api.logSources,
-    refetchInterval: 15_000,
+    enabled,
+    refetchInterval: enabled ? 15_000 : false,
   });
 }
 
@@ -46,8 +56,104 @@ export function useDashboard() {
   return useQuery({ queryKey: queryKeys.dashboard, queryFn: api.dashboard, refetchInterval: 8_000 });
 }
 
+export function useHostGroups() {
+  return useQuery({
+    queryKey: queryKeys.hostGroups,
+    queryFn: api.hostGroups,
+    refetchInterval: 15_000,
+  });
+}
+
+export function useHostGroupImpact(groupId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.hostGroupImpact(groupId ?? ""),
+    queryFn: () => api.hostGroupImpact(groupId!),
+    enabled: Boolean(groupId && groupId !== "ungrouped"),
+  });
+}
+
 export function useHosts() {
   return useQuery({ queryKey: queryKeys.hosts, queryFn: api.hosts, refetchInterval: 10_000 });
+}
+
+function invalidateHostGroupSurfaces(
+  client: ReturnType<typeof useQueryClient>,
+  options: { action?: boolean; assignment?: boolean; deletion?: boolean; update?: boolean } = {},
+) {
+  client.invalidateQueries({ queryKey: queryKeys.hostGroups });
+  client.invalidateQueries({ queryKey: queryKeys.hosts });
+  client.invalidateQueries({ queryKey: ["host"] });
+  client.invalidateQueries({ queryKey: queryKeys.dashboard });
+  client.invalidateQueries({ queryKey: ["stacks"] });
+  client.invalidateQueries({ queryKey: ["stack"] });
+  client.invalidateQueries({ queryKey: ["log-sources"] });
+  client.invalidateQueries({ queryKey: ["audit"] });
+  if (options.action || options.update) {
+    client.invalidateQueries({ queryKey: queryKeys.operations });
+    client.invalidateQueries({ queryKey: queryKeys.updateQueue });
+  }
+  if (options.assignment || options.deletion) {
+    client.invalidateQueries({ queryKey: queryKeys.registries });
+    client.invalidateQueries({ queryKey: queryKeys.keys });
+    client.invalidateQueries({ queryKey: queryKeys.users });
+  }
+  if (options.deletion) {
+    client.invalidateQueries({ queryKey: queryKeys.tasks });
+  }
+}
+
+export function useCreateHostGroup() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (body: HostGroupInput) => api.createHostGroup(body),
+    onSuccess: () => invalidateHostGroupSurfaces(client),
+  });
+}
+
+export function useUpdateHostGroup() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: Partial<HostGroupInput> }) => api.updateHostGroup(id, body),
+    onSuccess: () => invalidateHostGroupSurfaces(client, { update: true }),
+  });
+}
+
+export function useDeleteHostGroup() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteHostGroup(id),
+    onSuccess: () => invalidateHostGroupSurfaces(client, { assignment: true, deletion: true }),
+  });
+}
+
+export function useReorderHostGroups() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => api.reorderHostGroups(ids),
+    onSuccess: (groups) => {
+      client.setQueryData(queryKeys.hostGroups, groups);
+      client.invalidateQueries({ queryKey: queryKeys.dashboard });
+      client.invalidateQueries({ queryKey: ["audit"] });
+    },
+  });
+}
+
+export function useAssignHostGroup() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ hostId, groupId }: { hostId: string; groupId: string | null }) =>
+      api.assignHostGroup(hostId, groupId),
+    onSuccess: () => invalidateHostGroupSurfaces(client, { assignment: true }),
+  });
+}
+
+export function useActionHostGroup() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, action }: { groupId: string; action: HostGroupAction }) =>
+      api.actionHostGroup(groupId, action),
+    onSuccess: () => invalidateHostGroupSurfaces(client, { action: true }),
+  });
 }
 
 export function useHost(id: string) {
@@ -156,6 +262,23 @@ export function useDeleteUser() {
     onSuccess: () => {
       client.invalidateQueries({ queryKey: queryKeys.users });
       client.invalidateQueries({ queryKey: ["audit"] });
+    },
+  });
+}
+
+export function useUpdateUserGrants() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, grants }: { id: string; grants: UserGrantsInput }) => api.updateUserGrants(id, grants),
+    onSuccess: () => {
+      client.invalidateQueries({ queryKey: queryKeys.users });
+      client.invalidateQueries({ queryKey: queryKeys.me });
+      client.invalidateQueries({ queryKey: ["audit"] });
+      client.invalidateQueries({ queryKey: queryKeys.dashboard });
+      client.invalidateQueries({ queryKey: ["stacks"] });
+      client.invalidateQueries({ queryKey: ["stack"] });
+      client.invalidateQueries({ queryKey: queryKeys.hosts });
+      client.invalidateQueries({ queryKey: ["log-sources"] });
     },
   });
 }
@@ -554,5 +677,58 @@ export function usePruneRevokedKeys() {
   return useMutation({
     mutationFn: api.pruneRevokedKeys,
     onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.keys }),
+  });
+}
+
+function mergeUiPreferences(value?: Partial<UserUiPreferences> | null): UserUiPreferences {
+  return {
+    stacksGrouped: value?.stacksGrouped ?? DEFAULT_USER_UI_PREFERENCES.stacksGrouped,
+    collapsedStackGroups: [
+      ...(value?.collapsedStackGroups ?? DEFAULT_USER_UI_PREFERENCES.collapsedStackGroups),
+    ],
+    collapsedOverviewGroups: [
+      ...(value?.collapsedOverviewGroups ?? DEFAULT_USER_UI_PREFERENCES.collapsedOverviewGroups),
+    ],
+    collapsedHostGroups: [
+      ...(value?.collapsedHostGroups ?? DEFAULT_USER_UI_PREFERENCES.collapsedHostGroups),
+    ],
+  };
+}
+
+export function useUiPreferences(): UserUiPreferences {
+  const me = useMe();
+  const data = me.data?.preferences?.ui;
+  return useMemo(() => mergeUiPreferences(data), [data]);
+}
+
+export function useUpdateUiPreferences() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (patch: Partial<UserUiPreferences>) => {
+      const current = client.getQueryData<MeResponse>(queryKeys.me);
+      const base = mergeUiPreferences(current?.preferences?.ui);
+      const next: UserUiPreferences = {
+        stacksGrouped: patch.stacksGrouped ?? base.stacksGrouped,
+        collapsedStackGroups: patch.collapsedStackGroups ?? base.collapsedStackGroups,
+        collapsedOverviewGroups: patch.collapsedOverviewGroups ?? base.collapsedOverviewGroups,
+        collapsedHostGroups: patch.collapsedHostGroups ?? base.collapsedHostGroups,
+      };
+      return api.updatePreferences({ ui: next });
+    },
+    onSuccess: (response) => {
+      let updated = false;
+      client.setQueryData<MeResponse>(queryKeys.me, (current) => {
+        if (!current) return current;
+        updated = true;
+        return {
+          ...current,
+          preferences: {
+            ...current.preferences,
+            ui: response.ui,
+          },
+        };
+      });
+      if (!updated) client.invalidateQueries({ queryKey: queryKeys.me });
+    },
   });
 }

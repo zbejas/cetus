@@ -1,4 +1,5 @@
 import type { TaskSummary } from "./tasks.ts";
+import type { GroupColor } from "./hostGroups.ts";
 
 export type Role = "admin" | "operator" | "viewer";
 
@@ -21,11 +22,58 @@ export interface Actor {
 
 export type HostStatus = "online" | "offline" | "degraded";
 
+export interface HostGroupSummary {
+  id: string;
+  name: string;
+  color: GroupColor;
+  position: number;
+  hostCount: number;
+  onlineHosts: number;
+  stackCount: number;
+  runningStacks: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HostGroupInput {
+  name: string;
+  color?: GroupColor;
+  position?: number;
+}
+
+export interface GroupActionItem {
+  stackId: string;
+  stackName: string;
+  hostId: string;
+  hostName: string;
+  operationId?: string;
+  queueId?: string;
+  reason?: string;
+}
+
+export interface GroupActionResult {
+  started: GroupActionItem[];
+  queued: GroupActionItem[];
+  skipped: GroupActionItem[];
+}
+
+export interface HostGroupImpact {
+  hosts: number;
+  stacks: number;
+  tasks: number;
+  keys: number;
+  registryCredentials: number;
+  users: number;
+}
+
 export interface HostSummary {
   id: string;
   name: string;
   slug: string;
   kind: "local" | "worker";
+  groupId: string | null;
+  groupName: string | null;
+  groupColor: string | null;
   localAddress?: string | null;
   status: HostStatus;
   cetusVersion: string | null;
@@ -81,6 +129,9 @@ export interface StackSummary {
   hostId: string;
   hostName: string;
   hostKind: HostSummary["kind"];
+  groupId: string | null;
+  groupName: string | null;
+  groupColor: string | null;
   name: string;
   displayName: string;
   description: string;
@@ -235,6 +286,7 @@ export interface ApiKeySummary {
   scopes: string[];
   hostIds: string[];
   stackIds: string[];
+  groupIds: string[];
   createdBy: string;
   createdAt: string;
   lastUsedAt: string | null;
@@ -256,6 +308,7 @@ export interface DashboardData {
     containers: number;
     updates: number;
   };
+  hostGroups: HostGroupSummary[];
   hosts: HostSummary[];
   recentStacks: StackSummary[];
   activity: AuditEntry[];
@@ -319,12 +372,20 @@ export interface RegistryCredentialHost {
   kind: HostSummary["kind"];
 }
 
+export interface RegistryCredentialGroup {
+  id: string;
+  name: string;
+  color: GroupColor;
+}
+
 export interface RegistryCredentialSummary {
   id: string;
   registry: string;
   registryKey: string;
   username: string;
   hostIds: string[];
+  groupIds: string[];
+  groups: RegistryCredentialGroup[];
   hosts: RegistryCredentialHost[];
   enabled: boolean;
   createdAt: string;
@@ -335,9 +396,31 @@ export interface RegistryCredentialInput {
   registry: string;
   username: string;
   secret?: string;
-  hostIds: string[];
+  hostIds?: string[];
+  groupIds?: string[];
   enabled?: boolean;
 }
+
+export interface UserGrantSummary {
+  hostIds: string[];
+  stackIds: string[];
+  groupIds: string[];
+  restricted: boolean;
+}
+
+export interface UserUiPreferences {
+  stacksGrouped: boolean;
+  collapsedStackGroups: string[];
+  collapsedOverviewGroups: string[];
+  collapsedHostGroups: string[];
+}
+
+export const DEFAULT_USER_UI_PREFERENCES: UserUiPreferences = {
+  stacksGrouped: true,
+  collapsedStackGroups: [],
+  collapsedOverviewGroups: [],
+  collapsedHostGroups: [],
+};
 
 export interface DockerInfo {
   serverVersion: string;
@@ -454,6 +537,9 @@ export interface LogSource {
   hostId: string;
   hostName: string;
   hostKind: "local" | "worker";
+  groupId: string | null;
+  groupName: string | null;
+  groupColor: string | null;
   stackId: string | null;
   stackName: string | null;
   running: boolean;

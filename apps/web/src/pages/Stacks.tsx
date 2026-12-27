@@ -22,9 +22,21 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { StackStatus, StackSummary } from "@shared/types";
+import type { HostGroupSummary, StackStatus, StackSummary } from "@shared/types";
 import { api, ApiError, can, scopeReason } from "../lib/api";
-import { queryKeys, useCreateStack, useHosts, useMe, useScanStacks, useStacks } from "../lib/queries";
+import {
+  queryKeys,
+  useCreateStack,
+  useHostGroups,
+  useHosts,
+  useMe,
+  useScanStacks,
+  useStacks,
+  useUiPreferences,
+  useUpdateUiPreferences,
+} from "../lib/queries";
+import { GroupSectionHeader, groupInfo, UNGROUPED_GROUP_ID } from "../components/HostGroups";
+import type { GroupHeaderInfo } from "../components/HostGroups";
 import { useToast } from "../components/Toast";
 import { StatusBadge } from "../components/Status";
 import { Button, Dialog, EmptyState, IconButton, Input, PageHeader, Skeleton } from "../components/ui";
@@ -74,6 +86,9 @@ function matchesStatus(stack: StackSummary, tab: StatusTab) {
 export function StacksPage() {
   const stacks = useStacks();
   const hostsQuery = useHosts();
+  const hostGroupsQuery = useHostGroups();
+  const uiPreferences = useUiPreferences();
+  const updateUiPreferences = useUpdateUiPreferences();
   const scan = useScanStacks();
   const create = useCreateStack();
   const me = useMe();
@@ -89,6 +104,11 @@ export function StacksPage() {
   const [search, setSearch] = useState("");
   const [statusTab, setStatusTab] = useState<StatusTab>("all");
   const [hostFilter, setHostFilter] = useState(urlHostId);
+  const [groupFilter, setGroupFilter] = useState("all");
+  const [groupedView, setGroupedView] = useState(uiPreferences.stacksGrouped);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(
+    () => new Set(uiPreferences.collapsedStackGroups),
+  );
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState<"start" | "stop" | "delete" | null>(null);
   const [rowBusy, setRowBusy] = useState<string | null>(null);
@@ -119,14 +139,70 @@ export function StacksPage() {
     ? ""
     : hosts.find((host) => host.id === hostFilter)?.name ?? hostFilter;
 
+  const hostGroups = useMemo(() => hostGroupsQuery.data ?? [], [hostGroupsQuery.data]);
+  const hasGroups = hostGroups.length > 0;
+
+  const allStacksByGroup = useMemo(() => {
+    const map = new Map<string, StackSummary[]>();
+    all.forEach((stack) => {
+      const key = stack.groupId ?? UNGROUPED_GROUP_ID;
+      const list = map.get(key);
+      if (list) list.push(stack);
+      else map.set(key, [stack]);
+    });
+    return map;
+  }, [all]);
+
+  const groupHostIds = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const add = (key: string, hostId: string) => {
+      const set = map.get(key);
+      if (set) set.add(hostId);
+      else map.set(key, new Set([hostId]));
+    };
+    (hostsQuery.data ?? []).forEach((host) => add(host.groupId ?? UNGROUPED_GROUP_ID, host.id));
+    all.forEach((stack) => add(stack.groupId ?? UNGROUPED_GROUP_ID, stack.hostId));
+    return map;
+  }, [all, hostsQuery.data]);
+
+  const groupMeta = useMemo(() => {
+    const map = new Map<string, { info: GroupHeaderInfo; summary: HostGroupSummary | null }>();
+    hostGroups.forEach((group) => {
+      map.set(group.id, {
+        info: { id: group.id, name: group.name, color: group.color },
+        summary: group,
+      });
+    });
+    all.forEach((stack) => {
+      if (!stack.groupId || map.has(stack.groupId)) return;
+      map.set(stack.groupId, {
+        info: groupInfo(stack.groupId, stack.groupName, stack.groupColor),
+        summary: null,
+      });
+    });
+    return map;
+  }, [all, hostGroups]);
+
+  const groupOrder = useMemo(() => {
+    const ids = hostGroups.map((group) => group.id);
+    groupMeta.forEach((_meta, id) => {
+      if (!ids.includes(id)) ids.push(id);
+    });
+    if (!ids.includes(UNGROUPED_GROUP_ID)) ids.push(UNGROUPED_GROUP_ID);
+    return ids;
+  }, [groupMeta, hostGroups]);
+
   const searched = useMemo(() => {
     const query = search.trim().toLowerCase();
     return all.filter((stack) => {
       if (hostFilter !== "all" && stack.hostId !== hostFilter) return false;
+      if (hasGroups && groupFilter !== "all" && (stack.groupId ?? UNGROUPED_GROUP_ID) !== groupFilter) return false;
       if (!query) return true;
-      return `${stack.name} ${stack.displayName} ${stack.tags.join(" ")} ${stack.hostName}`.toLowerCase().includes(query);
+      return `${stack.name} ${stack.displayName} ${stack.tags.join(" ")} ${stack.hostName} ${stack.groupName ?? ""}`
+        .toLowerCase()
+        .includes(query);
     });
-  }, [all, hostFilter, search]);
+  }, [all, groupFilter, hasGroups, hostFilter, search]);
 
   const filtered = useMemo(
     () => searched.filter((stack) => matchesStatus(stack, statusTab)),
@@ -140,6 +216,37 @@ export function StacksPage() {
     [filtered],
   );
 
+  const groupedSections = useMemo(() => {
+    const filteredByGroup = new Map<string, StackSummary[]>();
+    sorted.forEach((stack) => {
+      const key = stack.groupId ?? UNGROUPED_GROUP_ID;
+      const list = filteredByGroup.get(key);
+      if (list) list.push(stack);
+      else filteredByGroup.set(key, [stack]);
+    });
+    const sections: Array<{
+      info: GroupHeaderInfo;
+      stacks: StackSummary[];
+      hostCount: number;
+      stackCount: number;
+      runningCount: number;
+    }> = [];
+    groupOrder.forEach((id) => {
+      const stacksInGroup = filteredByGroup.get(id);
+      if (!stacksInGroup || stacksInGroup.length === 0) return;
+      const meta = id === UNGROUPED_GROUP_ID ? undefined : groupMeta.get(id);
+      const info = id === UNGROUPED_GROUP_ID
+        ? groupInfo(null, null, null)
+        : meta?.info ?? groupInfo(id, null, null);
+      const groupStacks = allStacksByGroup.get(id) ?? [];
+      const stackCount = groupStacks.length;
+      const runningCount = groupStacks.filter((stack) => stack.status === "running").length;
+      const hostCount = meta?.summary?.hostCount ?? groupHostIds.get(id)?.size ?? 0;
+      sections.push({ info, stacks: stacksInGroup, hostCount, stackCount, runningCount });
+    });
+    return sections;
+  }, [allStacksByGroup, groupHostIds, groupMeta, groupOrder, sorted]);
+
   const statusCounts = useMemo(() => ({
     all: searched.length,
     running: searched.filter((stack) => matchesStatus(stack, "running")).length,
@@ -149,7 +256,7 @@ export function StacksPage() {
 
   const totalRunning = all.filter((stack) => stack.status === "running").length;
   const visibleRunning = filtered.filter((stack) => stack.status === "running").length;
-  const hasFilters = search.trim() !== "" || statusTab !== "all" || hostFilter !== "all";
+  const hasFilters = search.trim() !== "" || statusTab !== "all" || hostFilter !== "all" || (hasGroups && groupFilter !== "all");
   const visibleIds = useMemo(() => sorted.map((stack) => stack.id), [sorted]);
   const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
   const someSelected = visibleIds.some((id) => selected.has(id));
@@ -179,6 +286,23 @@ export function StacksPage() {
   useEffect(() => {
     setHostFilter((current) => (current === urlHostId ? current : urlHostId));
   }, [urlHostId]);
+
+  useEffect(() => {
+    setGroupedView(uiPreferences.stacksGrouped);
+  }, [uiPreferences.stacksGrouped]);
+
+  useEffect(() => {
+    const incoming = uiPreferences.collapsedStackGroups;
+    setCollapsedGroups((current) => {
+      if (current.size === incoming.length && incoming.every((id) => current.has(id))) return current;
+      return new Set(incoming);
+    });
+  }, [uiPreferences.collapsedStackGroups]);
+
+  useEffect(() => {
+    if (groupFilter === "all") return;
+    if (!hasGroups || !groupOrder.includes(groupFilter)) setGroupFilter("all");
+  }, [groupFilter, groupOrder, hasGroups]);
 
   useEffect(() => {
     const visible = new Set(visibleIds);
@@ -247,9 +371,34 @@ export function StacksPage() {
     setSearch("");
     setStatusTab("all");
     setHostFilter("all");
+    setGroupFilter("all");
     const url = new URL(window.location.href);
     url.searchParams.delete("hostId");
     window.history.replaceState(window.history.state, "", url);
+  }
+
+  function changeGroupedView(next: boolean) {
+    setGroupedView(next);
+    updateUiPreferences.mutate({ stacksGrouped: next });
+  }
+
+  function toggleGroupCollapsed(groupId: string) {
+    const next = new Set(collapsedGroups);
+    if (next.has(groupId)) next.delete(groupId);
+    else next.add(groupId);
+    setCollapsedGroups(next);
+    updateUiPreferences.mutate({ collapsedStackGroups: Array.from(next) });
+  }
+
+  function toggleGroupSelection(ids: string[]) {
+    if (ids.length === 0) return;
+    setSelected((current) => {
+      const next = new Set(current);
+      const allSelectedInGroup = ids.every((id) => next.has(id));
+      if (allSelectedInGroup) ids.forEach((id) => next.delete(id));
+      else ids.forEach((id) => next.add(id));
+      return next;
+    });
   }
 
   function toggleAll() {
@@ -588,6 +737,44 @@ export function StacksPage() {
               </div>
             </div>
 
+            {hasGroups ? (
+              <>
+                <div className="tabs stack-view-toggle" role="group" aria-label="Stack layout">
+                  <button
+                    type="button"
+                    className="tab"
+                    data-active={groupedView}
+                    aria-pressed={groupedView}
+                    onClick={() => changeGroupedView(true)}
+                  >
+                    Grouped
+                  </button>
+                  <button
+                    type="button"
+                    className="tab"
+                    data-active={!groupedView}
+                    aria-pressed={!groupedView}
+                    onClick={() => changeGroupedView(false)}
+                  >
+                    Flat
+                  </button>
+                </div>
+                <select
+                  className="select"
+                  value={groupFilter}
+                  onChange={(event) => setGroupFilter(event.target.value)}
+                  aria-label="Filter stacks by group"
+                  style={{ width: 150, flex: "0 1 170px" }}
+                >
+                  <option value="all">All groups</option>
+                  {groupOrder.filter((id) => id !== UNGROUPED_GROUP_ID).map((id) => (
+                    <option key={id} value={id}>{groupMeta.get(id)?.info.name ?? id}</option>
+                  ))}
+                  <option value={UNGROUPED_GROUP_ID}>Ungrouped</option>
+                </select>
+              </>
+            ) : null}
+
             {hosts.length > 1 || hostFilter !== "all" ? (
               <select
                 className="select"
@@ -736,21 +923,66 @@ export function StacksPage() {
                     <th scope="col" style={{ textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {sorted.map((stack) => (
-                    <StackRow
-                      key={stack.id}
-                      stack={stack}
-                      selected={selected.has(stack.id)}
-                      busyAction={rowBusy?.startsWith(`${stack.id}:`) ? rowBusy.slice(stack.id.length + 1) : null}
-                      onToggle={() => toggleSelected(stack.id)}
-                      onOpen={() => openStack(stack)}
-                      onAction={(action) => void runStackAction(stack, action)}
-                      onMore={() => setMoreStack(stack)}
-                      canDeploy={canDeploy}
-                    />
-                  ))}
-                </tbody>
+                {hasGroups && groupedView ? (
+                  groupedSections.map((section) => {
+                    const isCollapsed = collapsedGroups.has(section.info.id);
+                    const groupIds = section.stacks.map((stack) => stack.id);
+                    return (
+                      <tbody key={section.info.id} className="stacks-group-tbody">
+                        <tr className="stack-group-row">
+                          <td colSpan={7}>
+                            <div className="stack-group-header-row">
+                              <GroupSelectAll
+                                groupName={section.info.name}
+                                ids={groupIds}
+                                selected={selected}
+                                onToggle={() => toggleGroupSelection(groupIds)}
+                              />
+                              <GroupSectionHeader
+                                group={section.info}
+                                summary={`${section.runningCount} of ${section.stackCount} running`}
+                                collapsed={isCollapsed}
+                                onToggleCollapse={() => toggleGroupCollapsed(section.info.id)}
+                                hostCount={section.hostCount}
+                                stackCount={section.stackCount}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                        {isCollapsed ? null : section.stacks.map((stack) => (
+                          <StackRow
+                            key={stack.id}
+                            stack={stack}
+                            selected={selected.has(stack.id)}
+                            busyAction={rowBusy?.startsWith(`${stack.id}:`) ? rowBusy.slice(stack.id.length + 1) : null}
+                            onToggle={() => toggleSelected(stack.id)}
+                            onOpen={() => openStack(stack)}
+                            onAction={(action) => void runStackAction(stack, action)}
+                            onMore={() => setMoreStack(stack)}
+                            canDeploy={canDeploy}
+                          />
+                        ))}
+                      </tbody>
+                    );
+                  })
+                ) : (
+                  <tbody>
+                    {sorted.map((stack) => (
+                      <StackRow
+                        key={stack.id}
+                        stack={stack}
+                        selected={selected.has(stack.id)}
+                        busyAction={rowBusy?.startsWith(`${stack.id}:`) ? rowBusy.slice(stack.id.length + 1) : null}
+                        onToggle={() => toggleSelected(stack.id)}
+                        onOpen={() => openStack(stack)}
+                        onAction={(action) => void runStackAction(stack, action)}
+                        onMore={() => setMoreStack(stack)}
+                        canDeploy={canDeploy}
+                        showGroup={hasGroups}
+                      />
+                    ))}
+                  </tbody>
+                )}
               </table>
             </div>
           )}
@@ -1032,6 +1264,40 @@ export function StacksPage() {
   );
 }
 
+function GroupSelectAll({
+  groupName,
+  ids,
+  selected,
+  onToggle,
+}: {
+  groupName: string;
+  ids: string[];
+  selected: Set<string>;
+  onToggle: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const allSelected = ids.length > 0 && ids.every((id) => selected.has(id));
+  const someSelected = ids.some((id) => selected.has(id));
+
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = someSelected && !allSelected;
+  }, [allSelected, someSelected]);
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className="stack-group-checkbox"
+      checked={allSelected}
+      onChange={onToggle}
+      disabled={ids.length === 0}
+      aria-label={`Select all stacks in ${groupName}`}
+      title={`Select all stacks in ${groupName}`}
+      onClick={(event) => event.stopPropagation()}
+    />
+  );
+}
+
 function StackRow({
   stack,
   selected,
@@ -1041,6 +1307,7 @@ function StackRow({
   onAction,
   onMore,
   canDeploy,
+  showGroup = false,
 }: {
   stack: StackSummary;
   selected: boolean;
@@ -1050,6 +1317,7 @@ function StackRow({
   onAction: (action: string) => void;
   onMore: () => void;
   canDeploy: boolean;
+  showGroup?: boolean;
 }) {
   const busy = Boolean(busyAction);
   const deployDisabled = busy || !canDeploy;
@@ -1118,6 +1386,7 @@ function StackRow({
             >
               {stack.name}
               {stack.tags.length > 0 ? ` · ${stack.tags.slice(0, 2).join(", ")}` : ""}
+              {showGroup && stack.groupName ? ` · ${stack.groupName}` : ""}
             </div>
           </div>
         </div>

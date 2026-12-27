@@ -54,11 +54,12 @@ One Bun server, one React SPA, file-owned Compose stacks, and every Docker host 
 ## What it does
 
 - **File-first.** Every stack stays on disk under the stacks directory. Cetus edits bytes, preserves comments, and keeps snapshots. SQLite is an index, not the source of truth.
-- **One fleet.** The manager runs its own Docker host and accepts outbound workers. Enroll a remote host without opening an inbound port.
+- **One fleet.** The manager runs its own Docker host and accepts outbound workers. Enroll a remote host without opening an inbound port. Organize hosts into groups such as Homelab VMs or Servers outside home, with grouped fleet views and group-wide start, stop, restart, and update actions.
 - **Real Compose.** Edit compose and env files, deploy, update, delete to trash, run service and container actions, and read live logs on local and worker hosts.
-- **Scheduled tasks.** Update images or start, stop, restart, and take stacks down on a once, interval, daily, weekly, monthly, or cron schedule. A task owns its targets, timezone, service filters, and update options, so a fleet-wide run can exclude stacks or individual services.
+- **Scheduled tasks.** Update images or start, stop, restart, and take stacks down on a once, interval, daily, weekly, monthly, or cron schedule. A task owns its targets (all stacks, selected stacks, or host groups plus Ungrouped), timezone, service filters, and update options, so a fleet-wide run can exclude stacks or individual services.
 - **Docker maintenance.** Prune unused images, volumes, networks, containers, and build cache on local and worker hosts, with scoped removal and audit.
-- **Scoped access.** Password and OIDC sign-in, roles, invites, API keys with host and stack targets, audit, and notifications.
+- **Scoped access.** Password and OIDC sign-in, roles, invites, per-user fleet grants, API keys with host, group, and stack targets, audit, and notifications.
+- **Fast navigation.** Search or jump finds stacks, containers, pages, and actions; container results open directly in Logs on the right host.
 - **Backups.** A consistent SQLite copy, the master key, and the stack files in one archive. Schedule daily, download, and restore on the next start.
 - **Agent-ready.** MCP runs over the same scoped keys, so an AI client sees exactly what the key allows. The generated OpenAPI reference is at `/api/docs`.
 
@@ -81,6 +82,7 @@ Workers dial out over one WebSocket. No inbound ports. Create a token on **Hosts
 ## Docs
 
 - [Architecture](docs/architecture.md): topology, request flow, data ownership, auth, schedulers.
+- [Host groups](docs/host-groups.md): group model, grouped views, group actions, group targets, grants.
 - [API and MCP](docs/api.md): REST conventions, OpenAPI, the API explorer, MCP tools, scopes.
 - [Backups](docs/backups.md): archive contents, schedule, retention, restore.
 - [Development](docs/development.md): setup, commands, gates, and common changes.
@@ -116,7 +118,7 @@ See [Development](docs/development.md) for the full command and test reference, 
 
 ## Status
 
-Cetus v1 is usable for a homelab fleet: file-first stacks, multi-host workers, scoped access, image updates, scheduled tasks, backups, OpenAPI, and an MCP surface with the same permissions.
+Cetus v1 is usable for a homelab fleet: file-first stacks, multi-host workers, host groups, scoped access with grants, image updates, scheduled tasks, backups, OpenAPI, and an MCP surface with the same permissions.
 
 Post-v1: passkeys and TOTP, remote PTY terminals, and a first-party CLI.
 

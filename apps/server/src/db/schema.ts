@@ -52,6 +52,17 @@ export const verification = sqliteTable("verification", {
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
 }, (table) => [index("verification_identifier_idx").on(table.identifier)]);
 
+export const hostGroup = sqliteTable("host_group", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  color: text("color").notNull().default("glacier"),
+  position: integer("position").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+}, (table) => [
+  uniqueIndex("host_group_name_idx").on(table.name),
+]);
+
 export const hostCredential = sqliteTable("host_credential", {
   hostId: text("host_id").primaryKey().references(() => host.id, { onDelete: "cascade" }),
   secretHash: text("secret_hash").notNull(),
@@ -65,6 +76,7 @@ export const host = sqliteTable("host", {
   slug: text("slug").notNull().unique(),
   kind: text("kind").$type<"local" | "worker">().notNull().default("local"),
   status: text("status").$type<"online" | "offline" | "degraded">().notNull().default("offline"),
+  groupId: text("group_id").references(() => hostGroup.id, { onDelete: "set null" }),
   dockerVersion: text("docker_version"),
   os: text("os"),
   arch: text("arch"),
@@ -74,7 +86,9 @@ export const host = sqliteTable("host", {
   labels: text("labels").notNull().default("{}"),
   lastSeenAt: integer("last_seen_at", { mode: "timestamp" }),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
-});
+}, (table) => [
+  index("host_group_idx").on(table.groupId),
+]);
 
 export const stack = sqliteTable("stack", {
   id: text("id").primaryKey(),
@@ -146,6 +160,7 @@ export const apiKey = sqliteTable("api_key", {
   scopes: text("scopes").notNull().default("[]"),
   hostIds: text("host_ids").notNull().default("[]"),
   stackIds: text("stack_ids").notNull().default("[]"),
+  groupIds: text("group_ids").notNull().default("[]"),
   createdBy: text("created_by"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
   lastUsedAt: integer("last_used_at", { mode: "timestamp" }),
@@ -165,6 +180,7 @@ export const registryCredential = sqliteTable("registry_credential", {
   username: text("username").notNull(),
   secret: text("secret").notNull(),
   hostIds: text("host_ids").notNull().default("[]"),
+  groupIds: text("group_ids").notNull().default("[]"),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
@@ -173,6 +189,15 @@ export const registryCredential = sqliteTable("registry_credential", {
 export const userPreference = sqliteTable("user_preference", {
   userId: text("user_id").primaryKey().references(() => user.id, { onDelete: "cascade" }),
   palette: text("palette"),
+  ui: text("ui").notNull().default("{}"),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
+});
+
+export const userGrant = sqliteTable("user_grant", {
+  userId: text("user_id").primaryKey().references(() => user.id, { onDelete: "cascade" }),
+  hostIds: text("host_ids").notNull().default("[]"),
+  stackIds: text("stack_ids").notNull().default("[]"),
+  groupIds: text("group_ids").notNull().default("[]"),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
 });
 
@@ -260,8 +285,9 @@ export const task = sqliteTable("task", {
   description: text("description").notNull().default(""),
   action: text("action").$type<"update" | "start" | "stop" | "restart" | "down">().notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
-  targetMode: text("target_mode").$type<"all" | "selected">().notNull().default("all"),
+  targetMode: text("target_mode").$type<"all" | "selected" | "group">().notNull().default("all"),
   excludeStackIds: text("exclude_stack_ids").notNull().default("[]"),
+  includeUngrouped: integer("include_ungrouped", { mode: "boolean" }).notNull().default(false),
   scheduleKind: text("schedule_kind").$type<"once" | "interval" | "cron">().notNull().default("cron"),
   timezone: text("timezone").notNull(),
   onceAt: integer("once_at", { mode: "timestamp" }),
@@ -273,10 +299,22 @@ export const task = sqliteTable("task", {
   lastStatus: text("last_status").$type<"running" | "success" | "partial" | "failed" | "skipped" | "missed" | "interrupted">(),
   completedAt: integer("completed_at", { mode: "timestamp" }),
   createdBy: text("created_by").notNull().default("system"),
+  createdById: text("created_by_id"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().$defaultFn(now),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().$defaultFn(now),
 }, (table) => [
   index("task_enabled_next_idx").on(table.enabled, table.nextRunAt),
+]);
+
+export const taskGroup = sqliteTable("task_group", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id").notNull().references(() => task.id, { onDelete: "cascade" }),
+  groupId: text("group_id").notNull().references(() => hostGroup.id, { onDelete: "cascade" }),
+  position: integer("position").notNull().default(0),
+}, (table) => [
+  uniqueIndex("task_group_task_group_idx").on(table.taskId, table.groupId),
+  index("task_group_task_idx").on(table.taskId),
+  index("task_group_group_idx").on(table.groupId),
 ]);
 
 export const taskTarget = sqliteTable("task_target", {
@@ -332,6 +370,7 @@ export const schema = {
   session,
   account,
   verification,
+  hostGroup,
   host,
   hostCredential,
   stack,
@@ -341,6 +380,7 @@ export const schema = {
   setting,
   registryCredential,
   userPreference,
+  userGrant,
   invite,
   notificationChannel,
   notificationDelivery,
@@ -348,6 +388,7 @@ export const schema = {
   snapshot,
   updateQueue,
   task,
+  taskGroup,
   taskTarget,
   taskRun,
   taskRunTarget,

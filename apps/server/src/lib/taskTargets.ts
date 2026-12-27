@@ -2,6 +2,7 @@ import type { TaskAction, TaskTargetInput, TaskTargetMode, TaskTargetView, TaskU
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import type { ActorAccess } from "./security.ts";
 import { isCetusLifecycleTarget } from "./selfInfo.ts";
 import { readMetadata } from "./stacks.ts";
 import type { TaskKeyRestrictions } from "./taskConfig.ts";
@@ -20,12 +21,15 @@ export interface TaskTargetHost {
   name: string;
   kind: "local" | "worker";
   status: string;
+  groupId: string | null;
 }
 
 export interface TaskTargetTask {
   action: TaskAction;
   targetMode: TaskTargetMode;
   excludeStackIds: string[];
+  groupIds?: string[];
+  includeUngrouped?: boolean;
   updateOptions: TaskUpdateOptions | null;
 }
 
@@ -34,7 +38,8 @@ export interface BuildTaskTargetViewsInput {
   savedTargets: TaskTargetInput[];
   stacks: TaskTargetStack[];
   hosts: TaskTargetHost[];
-  restrictions?: TaskKeyRestrictions;
+  access?: ActorAccess;
+  restrictions?: TaskKeyRestrictions | ActorAccess;
   isCetusLifecycle?: (stack: TaskTargetStack) => boolean;
 }
 
@@ -52,25 +57,45 @@ function normalizeNames(value: string[] | undefined): string[] {
   return Array.from(new Set((value ?? []).map((entry) => entry.trim()).filter(Boolean)));
 }
 
-function isRestricted(restrictions: TaskKeyRestrictions | undefined) {
-  return Boolean(restrictions && (restrictions.hostIds.length > 0 || restrictions.stackIds.length > 0));
+function normalizeAccess(
+  value: ActorAccess | TaskKeyRestrictions | undefined,
+): ActorAccess | undefined {
+  if (!value) return undefined;
+  if ("kind" in value) return value;
+  const hostIds = Array.isArray(value.hostIds) ? value.hostIds : [];
+  const stackIds = Array.isArray(value.stackIds) ? value.stackIds : [];
+  const hostRestricted = hostIds.length > 0;
+  const stackRestricted = stackIds.length > 0;
+  return {
+    kind: "key",
+    restricted: hostRestricted || stackRestricted,
+    hostRestricted,
+    stackRestricted,
+    allowedHostIds: hostIds,
+    allowedStackIds: stackIds,
+  };
 }
 
-function stackAllowed(stack: TaskTargetStack, restrictions: TaskKeyRestrictions) {
-  if (restrictions.hostIds.length > 0 && !restrictions.hostIds.includes(stack.hostId)) return false;
-  if (restrictions.stackIds.length > 0 && !restrictions.stackIds.includes(stack.id)) return false;
+function stackAllowedForAccess(stack: TaskTargetStack, access: ActorAccess | undefined) {
+  if (!access || !access.restricted) return true;
+  if (access.kind === "key") {
+    if (access.hostRestricted && !access.allowedHostIds.includes(stack.hostId)) return false;
+    if (access.stackRestricted && !access.allowedStackIds.includes(stack.id)) return false;
+    return true;
+  }
+  if (access.kind === "user") return access.allowedStackIds.includes(stack.id);
   return true;
 }
 
-function hostFor(stacks: TaskTargetHost[], hostId: string): TaskTargetHost | null {
-  return stacks.find((host) => host.id === hostId) ?? null;
+function hostFor(hosts: TaskTargetHost[], hostId: string): TaskTargetHost | null {
+  return hosts.find((host) => host.id === hostId) ?? null;
 }
 
 function unavailableReason(
   task: TaskTargetTask,
   stack: TaskTargetStack | null,
   host: TaskTargetHost | null,
-  restrictions: TaskKeyRestrictions | undefined,
+  access: ActorAccess | undefined,
   isCetusLifecycle: (stack: TaskTargetStack) => boolean,
 ): string | null {
   if (!stack) return "Stack is no longer indexed.";
@@ -78,8 +103,9 @@ function unavailableReason(
     return "Cetus lifecycle stacks cannot run lifecycle tasks.";
   }
   if (host?.kind === "worker" && host.status !== "online") return "Worker is offline.";
-  if (isRestricted(restrictions) && restrictions && !stackAllowed(stack, restrictions)) {
-    return "This key is restricted to other hosts or stacks.";
+  if (!stackAllowedForAccess(stack, access)) {
+    if (access?.kind === "key") return "This key is restricted to other hosts or stacks.";
+    if (access?.kind === "user") return "This task is outside your access.";
   }
   return null;
 }
@@ -134,26 +160,74 @@ function missingView(
   };
 }
 
+function groupTargetHostIds(
+  task: TaskTargetTask,
+  hosts: Array<{ id: string; groupId: string | null }>,
+): Set<string> {
+  const groupIds = new Set(task.groupIds ?? []);
+  const includeUngrouped = task.includeUngrouped === true;
+  return new Set(
+    hosts
+      .filter((host) => {
+        const groupId = host.groupId ?? null;
+        if (groupId === null) return includeUngrouped;
+        return groupIds.has(groupId);
+      })
+      .map((host) => host.id),
+  );
+}
+
+function sortViews(stacks: TaskTargetStack[]) {
+  return stacks
+    .slice()
+    .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
+}
+
 export function buildTaskTargetViews(input: BuildTaskTargetViewsInput): TaskTargetView[] {
   const isCetusLifecycle = input.isCetusLifecycle ?? defaultIsCetusLifecycle;
+  const access = normalizeAccess(input.access ?? input.restrictions);
+  const excluded = new Set(input.task.excludeStackIds ?? []);
+
   if (input.task.targetMode === "all") {
-    if (isRestricted(input.restrictions)) return [];
-    const excluded = new Set(input.task.excludeStackIds);
-    return input.stacks
+    if (access?.kind === "key" && access.restricted) return [];
+    let stacks = input.stacks
       .filter((stack) => !excluded.has(stack.id))
-      .filter((stack) => input.task.action === "update" || !isCetusLifecycle(stack))
-      .slice()
-      .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id))
-      .map((stack) => {
-        const host = hostFor(input.hosts, stack.hostId);
-        return viewFor(
-          input.task,
-          stack,
-          host,
-          null,
-          unavailableReason(input.task, stack, host, input.restrictions, isCetusLifecycle),
-        );
-      });
+      .filter((stack) => input.task.action === "update" || !isCetusLifecycle(stack));
+    if (access?.kind === "user" && access.restricted) {
+      stacks = stacks.filter((stack) => stackAllowedForAccess(stack, access));
+    }
+    return sortViews(stacks).map((stack) => {
+      const host = hostFor(input.hosts, stack.hostId);
+      return viewFor(
+        input.task,
+        stack,
+        host,
+        null,
+        unavailableReason(input.task, stack, host, access, isCetusLifecycle),
+      );
+    });
+  }
+
+  if (input.task.targetMode === "group") {
+    if (access?.kind === "key" && access.restricted) return [];
+    const targetHostIds = groupTargetHostIds(input.task, input.hosts);
+    let stacks = input.stacks
+      .filter((stack) => targetHostIds.has(stack.hostId))
+      .filter((stack) => !excluded.has(stack.id))
+      .filter((stack) => input.task.action === "update" || !isCetusLifecycle(stack));
+    if (access?.kind === "user" && access.restricted) {
+      stacks = stacks.filter((stack) => stackAllowedForAccess(stack, access));
+    }
+    return sortViews(stacks).map((stack) => {
+      const host = hostFor(input.hosts, stack.hostId);
+      return viewFor(
+        input.task,
+        stack,
+        host,
+        null,
+        unavailableReason(input.task, stack, host, access, isCetusLifecycle),
+      );
+    });
   }
 
   const byId = new Map(input.stacks.map((stack) => [stack.id, stack]));
@@ -167,7 +241,7 @@ export function buildTaskTargetViews(input: BuildTaskTargetViewsInput): TaskTarg
       stack,
       host,
       saved,
-      unavailableReason(input.task, stack, host, input.restrictions, isCetusLifecycle),
+      unavailableReason(input.task, stack, host, access, isCetusLifecycle),
     );
   });
 }
@@ -184,6 +258,9 @@ export function taskTargetWarnings(
   const warnings: string[] = [];
   if (task.targetMode === "all" && omittedCetus > 0) {
     warnings.push(`${countLabel(omittedCetus, "Cetus stack")} excluded from all-stack tasks.`);
+  }
+  if (task.targetMode === "group" && omittedCetus > 0) {
+    warnings.push(`${countLabel(omittedCetus, "Cetus stack")} excluded from group tasks.`);
   }
   if (views.length === 0) {
     warnings.push("No stacks match this task.");
@@ -217,14 +294,16 @@ function toTargetStack(row: typeof schema.stack.$inferSelect): TaskTargetStack {
 export function resolveTaskTargetsDetailed(
   task: TaskTargetTask,
   targets: TaskTargetInput[],
-  restrictions?: TaskKeyRestrictions,
+  accessInput?: ActorAccess | TaskKeyRestrictions,
 ): TaskTargetResolution {
+  const access = normalizeAccess(accessInput);
   const stackList = stackRows();
   const hostList = hostRows().map((row) => ({
     id: row.id,
     name: row.name,
     kind: row.kind,
     status: row.status,
+    groupId: row.groupId ?? null,
   }));
   const stacks = stackList.map(toTargetStack);
   const views = buildTaskTargetViews({
@@ -232,11 +311,22 @@ export function resolveTaskTargetsDetailed(
     savedTargets: targets,
     stacks,
     hosts: hostList,
-    restrictions,
+    access,
   });
-  const omitted = task.targetMode === "all" && task.action !== "update"
-    ? stacks.filter((stack) => !task.excludeStackIds.includes(stack.id) && defaultIsCetusLifecycle(stack)).length
-    : 0;
+  let omitted = 0;
+  if (task.action !== "update") {
+    const excluded = new Set(task.excludeStackIds ?? []);
+    if (task.targetMode === "all") {
+      omitted = stacks.filter((stack) => !excluded.has(stack.id) && defaultIsCetusLifecycle(stack)).length;
+    } else if (task.targetMode === "group") {
+      const targetHostIds = groupTargetHostIds(task, hostList);
+      omitted = stacks.filter((stack) =>
+        targetHostIds.has(stack.hostId)
+        && !excluded.has(stack.id)
+        && defaultIsCetusLifecycle(stack)
+      ).length;
+    }
+  }
   return {
     targets: views,
     warnings: taskTargetWarnings(task, views, omitted),
@@ -246,7 +336,7 @@ export function resolveTaskTargetsDetailed(
 export function resolveTaskTargets(
   task: TaskTargetTask,
   targets: TaskTargetInput[],
-  restrictions?: TaskKeyRestrictions,
+  access?: ActorAccess | TaskKeyRestrictions,
 ): TaskTargetView[] {
-  return resolveTaskTargetsDetailed(task, targets, restrictions).targets;
+  return resolveTaskTargetsDetailed(task, targets, access).targets;
 }

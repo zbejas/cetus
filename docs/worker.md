@@ -9,8 +9,9 @@ Cetus workers are headless processes that dial out to one manager. This slice co
 | `apps/server/src/worker.ts` | Worker entrypoint, WebSocket client, snapshot loop, command executor |
 | `apps/server/src/lib/remote.ts` | Manager-side worker registry, command send, log request correlation |
 | `apps/server/src/lib/taskRunner.ts` | Task target dispatch to worker update and lifecycle operations |
-| `apps/server/src/lib/taskTargets.ts` | Offline worker target availability and target resolution |
-| `apps/server/src/lib/hosts.ts` | Host summaries and inventory, including remote snapshots |
+| `apps/server/src/lib/taskTargets.ts` | Offline worker target availability and target resolution for all, group, and selected modes |
+| `apps/server/src/lib/hostGroups.ts` | Manager-side host groups, host assignment, and registry resync on membership changes |
+| `apps/server/src/lib/hosts.ts` | Host summaries and inventory, including remote snapshots and group fields |
 | `apps/server/src/lib/stacks.ts` | `syncRemoteStacks` and remote stack detail reads |
 | `apps/server/src/lib/stackNames.ts` | Shared path-safe stack name validation for manager and worker |
 | `apps/server/src/lib/snapshots.ts` | Snapshot file listing and per-stack retention |
@@ -25,8 +26,10 @@ Cetus workers are headless processes that dial out to one manager. This slice co
 curl -X POST https://cetus.example/api/hosts/enroll \
   -H 'Content-Type: application/json' \
   --cookie 'better-auth.session_token=...' \
-  -d '{"name":"lxc-media"}'
+  -d '{"name":"lxc-media","groupId":"<host-group-id>"}'
 ```
+
+`groupId` is optional. When it is set, the group id is stored with the one-time token and applied when the worker enrolls if the group still exists; otherwise the host enrolls ungrouped. The worker enrollment page shows the same optional group selector.
 
 Response:
 
@@ -54,7 +57,7 @@ The manager stores only a hash of the enrollment token. The worker consumes the 
 
 Set `CETUS_LOCAL_ADDRESS` to the worker's LAN hostname or IP, without a scheme or port. The manager uses it for clickable service port links on that worker. Leave it unset to keep remote ports as plain text.
 
-3. The host appears in `/api/hosts` and in the unified stacks view. Remote stacks are indexed under the worker host. The worker host detail overview lists those stacks with status, running services, and last deploy.
+3. The host appears in `/api/hosts` and in the unified stacks view. Remote stacks are indexed under the worker host and inherit the host's group in grouped fleet views. The worker host detail overview lists those stacks with status, running services, and last deploy. Host groups are manager-side metadata; the worker does not receive or store group ids.
 
 ### Update a worker
 
@@ -116,12 +119,13 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - A task update target sends `auto-update` and uses the same health gate and rollback code as a panel update. A lifecycle target sends the Compose command, including `down --remove-orphans` for a down task.
 - `CETUS_TASK_CONCURRENCY` is manager-side. A task can start several update targets on the same worker at once; lifecycle targets in one task run are sequential. The manager skips a stack that already has a running operation.
 - A worker Cetus stack can be an update target only through `worker.self-update`. A worker build that does not support self-update fails that target until it is updated once manually. Lifecycle tasks never target a Cetus stack.
+- Group tasks resolve on the manager from host group membership. The worker receives the same `command` and `auto-update` messages as all-stack or selected tasks; no group message exists. An offline worker target is skipped in group tasks as well.
 
 ## What works
 
-- Enrollment with a 15-minute single-use token.
+- Enrollment with a 15-minute single-use token and an optional host group.
 - Reconnect with a stored worker secret.
-- Host status and inventory in the manager.
+- Host status and inventory in the manager, with manager-side host groups and grouped fleet views.
 - Remote stack list, services, health, CPU and memory samples. A snapshot reads containers once with `docker ps` and matches Compose project and service labels instead of running `docker compose ps` per stack. Compose and env text are omitted when their hashes did not change; the manager keeps the previous cached text for delta snapshots and the worker clears its cache on reconnect so the first snapshot is full.
 - Deploy, start, stop, restart, down, and update through the manager.
 - Per-service start, stop, and restart through the manager.
@@ -133,7 +137,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - Managed container start, stop, restart, pause, unpause, and remove through `container.action` and `container.actioned`. The worker rejects standalone containers without a Compose project label.
 - Remote image, volume, network, container, builder, and system maintenance through `maintenance` and `maintenance.result`. The worker sends a fresh snapshot after a successful action.
 - Remote registry digest checks and task update targets through `update-check` and `auto-update`.
-- Per-host registry credentials through `registry.auth`. The worker writes `<data>/docker/config.json` with mode `0600`, merges a visible host `~/.docker/config.json` under the Cetus credentials, points `DOCKER_CONFIG` at that directory, and uses it for digest checks and image pulls. The manager sends the full Cetus replacement at enrollment and whenever a credential changes.
+- Per-host registry credentials through `registry.auth`. The worker writes `<data>/docker/config.json` with mode `0600`, merges a visible host `~/.docker/config.json` under the Cetus credentials, points `DOCKER_CONFIG` at that directory, and uses it for digest checks and image pulls. The manager sends the full Cetus replacement at enrollment, whenever a credential changes, and when a host moves groups or a group is deleted; offline workers receive the latest config when they reconnect.
 - Cetus version reporting. The worker sends `cetusVersion` and `selfUpdateSupported` in its snapshot info, so the host page and dashboard can flag an out-of-date worker.
 - Safe worker self-update through `worker.self-update`. The worker identifies its own container, starts a detached helper with a rollback tag and health gate, and reports `operation.finished` after reconnecting.
 - All-stack update tasks include the hidden `cetus-worker` stack. It updates through self-update when the worker supports it, or fails that target until the worker is updated once manually. Lifecycle tasks exclude it.
@@ -156,15 +160,17 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - A worker command is not idempotent if the WebSocket drops after the command starts. The operation row keeps the error, and the worker sends a fresh snapshot on reconnect.
 - The shared image healthcheck exits `0` when `CETUS_MODE=worker`. A worker does not serve HTTP, so probing `/api/health` would mark the container unhealthy and the stack degraded. Liveness over the worker socket is tracked separately with heartbeats.
 - A stack whose name or Compose project is `cetus-worker` is hidden from fleet lists, registry sweeps, and bulk updates. Keep the `compose/worker.yaml` project name when changing the worker recipe.
-- The manager filters host and stack results for API keys with host or stack targets. Keep `keyRestrictions` and `filterHostsForActor` / `filterStacksForActor` in sync when adding routes.
+- The manager filters host, group, and stack results for API keys and user grants. Keep `getActorAccess`, `filterHostsForActor`, and `filterStacksForActor` in sync when adding routes or worker-facing tools.
 - The worker shares the Docker socket with its own Cetus container. Do not mount a remote Docker socket over a network.
 - A worker running Cetus before the self-update protocol reports no Cetus version and `worker.selfUpdateSupported: false`. Update it once manually with its Compose file. After it reconnects on the new build, the host page offers the update button and task update targets can include it.
 - The worker self-update helper receives the worker's `CETUS_*` environment variables plus `DOCKER_CONFIG`. Keep required Compose interpolation values in the worker environment or its stack `.env` file.
 - The worker Docker config contains base64 registry credentials, not sealed values. It can also include a merged host Docker login. Keep the worker data directory private and back it up as a secret.
 - Registry auth travels over the worker WebSocket. Use `wss://` outside local development; the manager sends credentials only after the worker authenticates with its secret.
+- Host groups have no worker protocol or host file counterpart. Do not add group fields to worker snapshots or expect workers to act on group ids; the manager joins group metadata and resyncs registry auth itself.
 
 ## Related docs
 
+- [Host groups](host-groups.md) - manager-side grouping, group actions, group targets, and grants
 - [Tasks](tasks.md) - schedules and task operations on workers
 - [Updates](updates.md)
 - [Decision log](decisions.md)

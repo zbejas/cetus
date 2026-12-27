@@ -27,9 +27,19 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { api, ApiError, can, scopeReason } from "../lib/api";
-import { queryKeys, useHost, useInventory, useMe, useStacks, useUpdateWorker } from "../lib/queries";
+import {
+  queryKeys,
+  useAssignHostGroup,
+  useHost,
+  useHostGroups,
+  useInventory,
+  useMe,
+  useStacks,
+  useUpdateWorker,
+} from "../lib/queries";
 import { useToast } from "../components/Toast";
 import { Badge, Button, Dialog, EmptyState, IconButton, Skeleton } from "../components/ui";
+import { GroupColorDot, groupInfo } from "../components/HostGroups";
 import { HostMaintenanceDialog, type MaintenanceTarget } from "../components/HostMaintenanceDialog";
 import { LogViewer } from "../components/LogViewer";
 import { StatusBadge } from "../components/Status";
@@ -63,8 +73,11 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
   const hostQuery = useHost(hostId);
   const inventoryQuery = useInventory(hostId);
   const stacksQuery = useStacks(`?hostId=${encodeURIComponent(hostId)}`);
+  const hostGroups = useHostGroups();
   const me = useMe();
   const updateWorker = useUpdateWorker();
+  const assignHostGroup = useAssignHostGroup();
+  const canAssignHost = can(me.data?.actor.scopes, "hosts:write");
   const canContainerWrite = can(me.data?.actor.scopes, "containers:write");
   const canWorkerUpdate = can(me.data?.actor.scopes, "updates:apply");
   const canImageWrite = can(me.data?.actor.scopes, "images:write");
@@ -84,7 +97,19 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [maintenance, setMaintenance] = useState<MaintenanceTarget | null>(null);
 
-  const host = inventoryQuery.data?.host ?? hostQuery.data;
+  const inventoryHost = inventoryQuery.data?.host;
+  const queryHost = hostQuery.data;
+  const host = useMemo(() => {
+    if (!inventoryHost && !queryHost) return undefined;
+    if (!queryHost) return inventoryHost;
+    if (!inventoryHost) return queryHost;
+    return {
+      ...inventoryHost,
+      groupId: queryHost.groupId,
+      groupName: queryHost.groupName,
+      groupColor: queryHost.groupColor,
+    };
+  }, [inventoryHost, queryHost]);
   const inventory = inventoryQuery.data;
   const remote = host ? host.kind !== "local" : hostId !== "host-local";
 
@@ -117,6 +142,20 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
       await refreshInventory();
     } catch (error) {
       toast.error("Worker update failed", errorMessage(error, "The worker update could not be started."));
+    }
+  }
+
+  async function changeHostGroup(groupId: string) {
+    if (!host) return;
+    try {
+      await assignHostGroup.mutateAsync({ hostId: host.id, groupId: groupId || null });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inventory(hostId) });
+      const groupName = groupId
+        ? hostGroups.data?.find((group) => group.id === groupId)?.name ?? "selected group"
+        : "Ungrouped";
+      toast.success("Host group updated", `${host.name} moved to ${groupName}.`);
+    } catch (error) {
+      toast.error("Host group change failed", errorMessage(error, "The host group could not be changed."));
     }
   }
 
@@ -187,6 +226,12 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
     );
   }
 
+  const hostGroup = groupInfo(host.groupId, host.groupName, host.groupColor);
+  const sortedGroups = [...(hostGroups.data ?? [])].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name));
+  const groupChoices: Array<{ id: string; name: string }> = sortedGroups.map((group) => ({ id: group.id, name: group.name }));
+  if (host.groupId && !groupChoices.some((group) => group.id === host.groupId)) {
+    groupChoices.push({ id: host.groupId, name: host.groupName ?? "Current group" });
+  }
   const dockerRoot = inventory?.info?.dockerRootDir ?? "";
   const counts: Partial<Record<HostTab, number>> = inventory
     ? {
@@ -214,6 +259,10 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
             <h2 style={{ margin: 0, fontSize: 26, fontWeight: 650, letterSpacing: "-0.045em" }}>{host.name}</h2>
             <StatusBadge status={host.status} />
             <Badge>{titleCase(host.kind)} host</Badge>
+            <span className="chip" style={{ height: 24, padding: "0 9px" }} title={`Group: ${hostGroup.name}`}>
+              <GroupColorDot color={hostGroup.color} size={8} />
+              {hostGroup.name}
+            </span>
             {host.workerUpdateAvailable ? <Badge tone="warn">Update available</Badge> : null}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 7, color: "var(--muted)", fontSize: 12 }}>
@@ -231,6 +280,25 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
           </div>
         </div>
         <div className="page-actions">
+          {canAssignHost ? (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <label className="sr-only" htmlFor="host-group-select">Group for {host.name}</label>
+              <GroupColorDot color={host.groupColor} size={8} />
+              <select
+                id="host-group-select"
+                className="select"
+                value={host.groupId ?? ""}
+                onChange={(event) => void changeHostGroup(event.target.value)}
+                disabled={assignHostGroup.isPending}
+                style={{ width: "auto", minWidth: 140, minHeight: 34 }}
+              >
+                <option value="">Ungrouped</option>
+                {groupChoices.map((group) => (
+                  <option key={group.id} value={group.id}>{group.name}</option>
+                ))}
+              </select>
+            </span>
+          ) : null}
           {host.kind === "worker" && host.workerUpdateAvailable ? (
             <Button
               variant="primary"

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Archive,
@@ -45,10 +45,12 @@ import type {
   ApiKeyCreated,
   ApiKeySummary,
   BackupSummary,
+  HostGroupSummary,
   HostSummary,
   RegistryCredentialInput,
   RegistryCredentialSummary,
   Role,
+  UserGrantSummary,
 } from "@shared/types";
 import {
   ApiError,
@@ -91,9 +93,12 @@ import {
   useRegistries,
   useSaveRegistry,
   useDeleteRegistry,
+  useHostGroups,
+  useUpdateUserGrants,
 } from "../lib/queries";
 import { formatBytes, formatDate, relativeTime, shortId, titleCase } from "../lib/format";
 import { useToast } from "../components/Toast";
+import { GroupColorDot } from "../components/HostGroups";
 import { Badge, Button, Dialog, EmptyState, IconButton, Input, PageHeader, Skeleton } from "../components/ui";
 
 type SettingsTab = "general" | "appearance" | "registries" | "authentication" | "mail" | "access" | "notifications" | "keys" | "mcp" | "audit" | "backup";
@@ -1207,6 +1212,7 @@ function RegistriesTab() {
   const me = useMe();
   const registries = useRegistries();
   const hosts = useHosts();
+  const hostGroups = useHostGroups();
   const deleteRegistry = useDeleteRegistry();
   const toast = useToast();
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -1251,8 +1257,9 @@ function RegistriesTab() {
           ) : null}
         </div>
         <div style={{ padding: "10px 16px", borderBottom: "1px solid var(--border)", color: "var(--muted)", fontSize: 12 }}>
-          Store a token once, then use it for image update checks and pulls on the hosts you pick. Secrets are encrypted
-          at rest and never returned to the browser.
+          Store a token once, then use it for image update checks and pulls on the hosts or host groups you pick. Group
+          membership resolves live, so the effective hosts update when hosts move groups. Secrets are encrypted at rest
+          and never returned to the browser.
         </div>
 
         {registries.isLoading ? (
@@ -1273,7 +1280,7 @@ function RegistriesTab() {
                 <tr>
                   <th scope="col">Registry</th>
                   <th scope="col">Username</th>
-                  <th scope="col">Hosts</th>
+                  <th scope="col">Targets</th>
                   <th scope="col">Status</th>
                   <th scope="col">Updated</th>
                   <th scope="col" style={{ textAlign: "right" }}>Actions</th>
@@ -1284,13 +1291,22 @@ function RegistriesTab() {
                   <tr key={credential.id}>
                     <td data-label="Registry"><span className="mono" style={{ fontSize: 11, overflowWrap: "anywhere" }}>{credential.registry}</span></td>
                     <td data-label="Username">{credential.username}</td>
-                    <td data-label="Hosts">
+                    <td data-label="Targets">
                       <span style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
-                        {credential.hosts.length
-                          ? credential.hosts.map((host) => (
-                              <span key={host.id} className="chip" style={{ fontSize: 10.5 }}>{host.name}</span>
-                            ))
-                          : <span style={{ color: "var(--muted)", fontSize: 11.5 }}>No matching hosts</span>}
+                        {credential.groups.map((group) => (
+                          <span key={`group-${group.id}`} className="chip" title={group.id} style={{ fontSize: 10.5 }}>
+                            <GroupColorDot color={group.color} size={8} />
+                            {group.name}
+                          </span>
+                        ))}
+                        {credential.hosts.map((host) => (
+                          <span key={`host-${host.id}`} className="chip" title={host.id} style={{ fontSize: 10.5 }}>
+                            {host.name}
+                          </span>
+                        ))}
+                        {!credential.groups.length && !credential.hosts.length ? (
+                          <span style={{ color: "var(--muted)", fontSize: 11.5 }}>No matching hosts</span>
+                        ) : null}
                       </span>
                     </td>
                     <td data-label="Status">
@@ -1332,7 +1348,8 @@ function RegistriesTab() {
           </p>
           <p className="help" style={{ margin: 0 }}>
             Use a personal access token with read access to packages. Leave the secret blank when editing to keep the
-            saved one. A credential can target each host once per registry.
+            saved one. Host groups resolve live, so a credential follows hosts as they join or leave groups. A
+            credential can target each host once per registry.
           </p>
         </div>
       </section>
@@ -1341,6 +1358,7 @@ function RegistriesTab() {
         open={dialogOpen}
         credential={editing}
         hosts={hosts.data ?? []}
+        groups={hostGroups.data ?? []}
         onClose={() => {
           setDialogOpen(false);
           setEditing(null);
@@ -1371,11 +1389,13 @@ function RegistryDialog({
   open,
   credential,
   hosts,
+  groups,
   onClose,
 }: {
   open: boolean;
   credential: RegistryCredentialSummary | null;
   hosts: HostSummary[];
+  groups: HostGroupSummary[];
   onClose: () => void;
 }) {
   const save = useSaveRegistry();
@@ -1384,6 +1404,7 @@ function RegistryDialog({
   const [username, setUsername] = useState("");
   const [secret, setSecret] = useState("");
   const [hostIds, setHostIds] = useState<string[]>([]);
+  const [groupIds, setGroupIds] = useState<string[]>([]);
   const [enabled, setEnabled] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -1393,6 +1414,7 @@ function RegistryDialog({
     setUsername(credential?.username ?? "");
     setSecret("");
     setHostIds(credential?.hostIds ?? []);
+    setGroupIds(credential?.groupIds ?? []);
     setEnabled(credential?.enabled ?? true);
     setFormError(null);
     save.reset();
@@ -1401,9 +1423,11 @@ function RegistryDialog({
   }, [open, credential]);
 
   function toggleHost(id: string) {
-    setHostIds((current) =>
-      current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
-    );
+    setHostIds((current) => toggleId(current, id));
+  }
+
+  function toggleGroup(id: string) {
+    setGroupIds((current) => toggleId(current, id));
   }
 
   async function submit(event: React.FormEvent) {
@@ -1422,24 +1446,32 @@ function RegistryDialog({
       setFormError("Enter a password or access token for this credential.");
       return;
     }
-    if (hostIds.length === 0) {
-      setFormError("Select at least one host.");
+    if (hostIds.length === 0 && groupIds.length === 0) {
+      setFormError("Select at least one host or host group.");
       return;
     }
     const body: RegistryCredentialInput = {
       registry: trimmedRegistry,
       username: trimmedUsername,
       hostIds,
+      groupIds,
       enabled,
       ...(secret.trim() ? { secret: secret.trim() } : {}),
     };
     try {
+      const saved = credential
+        ? await save.mutateAsync({ id: credential.id, body })
+        : await save.mutateAsync({ body });
+      const effectiveHosts = saved.hosts.length;
+      const hostLabel = `${effectiveHosts} host${effectiveHosts === 1 ? "" : "s"}`;
+      const groupCount = saved.groupIds.length;
+      const viaGroups = groupCount > 0
+        ? ` via ${groupCount} group${groupCount === 1 ? "" : "s"}`
+        : "";
       if (credential) {
-        await save.mutateAsync({ id: credential.id, body });
-        toast.success("Credential updated", `${trimmedRegistry} is saved for ${hostIds.length} host${hostIds.length === 1 ? "" : "s"}.`);
+        toast.success("Credential updated", `${trimmedRegistry} is saved for ${hostLabel}${viaGroups}.`);
       } else {
-        await save.mutateAsync({ body });
-        toast.success("Credential created", `${trimmedRegistry} now applies to ${hostIds.length} host${hostIds.length === 1 ? "" : "s"}.`);
+        toast.success("Credential created", `${trimmedRegistry} now applies to ${hostLabel}${viaGroups}.`);
       }
       setFormError(null);
       onClose();
@@ -1535,7 +1567,39 @@ function RegistryDialog({
               ))}
             </div>
           )}
-          <div className="help">The manager uses its own selection locally. Workers receive only credentials that target them.</div>
+          <div className="help">The manager uses its own selection locally. Workers receive only credentials that target them directly or through a host group.</div>
+        </div>
+
+        <div>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <span className="label" style={{ marginBottom: 0 }}>Host groups</span>
+            <span style={{ color: "var(--muted)", fontSize: 11 }}>{groupIds.length} selected</span>
+          </div>
+          {groups.length === 0 ? (
+            <div className="help">No host groups defined yet.</div>
+          ) : (
+            <div className="surface-soft" style={{ display: "grid", gap: 2, padding: "8px 10px", maxHeight: 170, overflow: "auto" }}>
+              {groups.map((group) => (
+                <label
+                  key={group.id}
+                  style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 28, padding: "2px 3px", borderRadius: 6, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={groupIds.includes(group.id)}
+                    onChange={() => toggleGroup(group.id)}
+                    style={{ width: 13, height: 13, accentColor: "var(--accent)", flex: "none" }}
+                  />
+                  <GroupColorDot color={group.color} />
+                  <span style={{ fontSize: 12.5, fontWeight: 550 }}>{group.name}</span>
+                  <span style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 10.5 }}>
+                    {group.hostCount} {group.hostCount === 1 ? "host" : "hosts"}
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+          <div className="help">Group membership resolves live. Effective hosts update automatically when a host joins or leaves a group.</div>
         </div>
 
         <SwitchRow
@@ -2017,6 +2081,7 @@ function AccessTab() {
   const invites = useInvites();
   const me = useMe();
   const settings = useSettings();
+  const hostGroups = useHostGroups();
   const updateUser = useUpdateUser();
   const revokeInvite = useRevokeInvite();
   const toast = useToast();
@@ -2084,7 +2149,7 @@ function AccessTab() {
           </div>
         </div>
         <div style={{ padding: "10px 16px", borderBottom: "1px solid var(--border)", color: "var(--muted)", fontSize: 12 }}>
-          Accounts, roles, and access are managed here. Invite links are one-time and expire after seven days. No email service is required.
+          Accounts, roles, and access are managed here. Grants can narrow a non-admin account to selected hosts, host groups, and stacks. Invite links are one-time and expire after seven days. No email service is required.
         </div>
 
         {users.isLoading ? (
@@ -2106,6 +2171,7 @@ function AccessTab() {
                   <th scope="col">Name</th>
                   <th scope="col">Email</th>
                   <th scope="col">Role</th>
+                  <th scope="col">Access</th>
                   <th scope="col">Created</th>
                   <th scope="col" style={{ textAlign: "right" }}>Actions</th>
                 </tr>
@@ -2114,6 +2180,9 @@ function AccessTab() {
                 {rows.map((user) => {
                   const isYou = user.id === currentUserId;
                   const role = (ROLE_META[user.role as Role] ? user.role : "viewer") as Role;
+                  const grants = user.grants ?? { hostIds: [], stackIds: [], groupIds: [], restricted: false };
+                  const restricted = role !== "admin" && grants.restricted;
+                  const grantSummary = grantTableSummary(grants, hostGroups.data ?? []);
                   return (
                     <tr key={user.id}>
                       <td data-label="Name">
@@ -2142,6 +2211,18 @@ function AccessTab() {
                           </span>
                         )}
                         {rolePendingId === user.id ? <span className="help" style={{ marginTop: 3 }}>Saving…</span> : null}
+                      </td>
+                      <td data-label="Access">
+                        {restricted ? (
+                          <div title={grantIdTitle(grants)} style={{ display: "inline-grid", gap: 2, justifyItems: "start" }}>
+                            <Badge tone="info">Limited</Badge>
+                            <span style={{ fontSize: 10.5, color: "var(--muted)", overflowWrap: "anywhere" }}>
+                              {grantSummary || "Restricted targets"}
+                            </span>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Full fleet</span>
+                        )}
                       </td>
                       <td data-label="Created">
                         <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{formatDate(user.createdAt)}</span>
@@ -2546,21 +2627,63 @@ function AddUserDialog({ open, smtpReady, onClose }: { open: boolean; smtpReady:
 function EditUserDialog({ user, onClose }: { user: UserSummary | null; onClose: () => void }) {
   const me = useMe();
   const updateUser = useUpdateUser();
+  const updateGrants = useUpdateUserGrants();
   const toast = useToast();
   const [name, setName] = useState("");
   const [role, setRole] = useState<Role>("viewer");
   const [formError, setFormError] = useState<string | null>(null);
+  const [savedGrants, setSavedGrants] = useState<GrantSelection>({ hostIds: [], stackIds: [], groupIds: [] });
+  const [hostIds, setHostIds] = useState<string[]>([]);
+  const [stackIds, setStackIds] = useState<string[]>([]);
+  const [groupIds, setGroupIds] = useState<string[]>([]);
+  const [grantError, setGrantError] = useState<string | null>(null);
+  const [stackFilter, setStackFilter] = useState("");
   const isSelf = user?.id === me.data?.user?.id;
+  const enabled = Boolean(user);
+  const userHosts = useQuery({ queryKey: queryKeys.hosts, queryFn: api.hosts, enabled });
+  const userStacks = useQuery({ queryKey: queryKeys.stacks(), queryFn: () => api.stacks(), enabled });
+  const userGroups = useQuery({ queryKey: queryKeys.hostGroups, queryFn: api.hostGroups, enabled });
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setFormError(null);
+      setGrantError(null);
+      setStackFilter("");
+      setSavedGrants({ hostIds: [], stackIds: [], groupIds: [] });
+      setHostIds([]);
+      setStackIds([]);
+      setGroupIds([]);
+      return;
+    }
+    const grants = user.grants ?? { hostIds: [], stackIds: [], groupIds: [], restricted: false };
     setName(user.name);
     setRole((ROLE_META[user.role as Role] ? user.role : "viewer") as Role);
+    setSavedGrants({ hostIds: [...grants.hostIds], stackIds: [...grants.stackIds], groupIds: [...grants.groupIds] });
+    setHostIds([...grants.hostIds]);
+    setStackIds([...grants.stackIds]);
+    setGroupIds([...grants.groupIds]);
+    setStackFilter("");
     setFormError(null);
+    setGrantError(null);
     updateUser.reset();
-    // updateUser is stable for the lifetime of this dialog.
+    updateGrants.reset();
+    // Mutation objects are stable for the lifetime of this dialog.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user]);
+
+  const grantsLocked = role === "admin";
+  const grantParts = grantCounts({ hostIds, stackIds, groupIds });
+  const grantsRestricted = !grantsLocked && grantParts.length > 0;
+  const grantsDirty =
+    !sameIdSet(hostIds, savedGrants.hostIds)
+    || !sameIdSet(stackIds, savedGrants.stackIds)
+    || !sameIdSet(groupIds, savedGrants.groupIds);
+  const stacks = userStacks.data ?? [];
+  const stackNeedle = stackFilter.trim().toLowerCase();
+  const visibleStacks = stacks.filter((stack) =>
+    !stackNeedle
+    || `${stack.displayName} ${stack.name} ${stack.hostName} ${stack.id}`.toLowerCase().includes(stackNeedle),
+  );
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -2581,6 +2704,42 @@ function EditUserDialog({ user, onClose }: { user: UserSummary | null; onClose: 
     } catch (error) {
       setFormError(errorMessage(error, "The user could not be updated."));
     }
+  }
+
+  async function saveGrants() {
+    if (!user || grantsLocked) return;
+    setGrantError(null);
+    try {
+      const updated = await updateGrants.mutateAsync({
+        id: user.id,
+        grants: { hostIds, stackIds, groupIds },
+      });
+      const nextGrants = updated.grants ?? {
+        hostIds,
+        stackIds,
+        groupIds,
+        restricted: hostIds.length + stackIds.length + groupIds.length > 0,
+      };
+      setSavedGrants({
+        hostIds: [...nextGrants.hostIds],
+        stackIds: [...nextGrants.stackIds],
+        groupIds: [...nextGrants.groupIds],
+      });
+      setHostIds([...nextGrants.hostIds]);
+      setStackIds([...nextGrants.stackIds]);
+      setGroupIds([...nextGrants.groupIds]);
+      const parts = grantCounts(nextGrants);
+      toast.success("Access updated", parts.length ? `Limited to ${parts.join(", ")}.` : "Full fleet access.");
+    } catch (error) {
+      setGrantError(errorMessage(error, "The access grants could not be saved."));
+    }
+  }
+
+  function clearGrants() {
+    setHostIds([]);
+    setStackIds([]);
+    setGroupIds([]);
+    setGrantError(null);
   }
 
   return (
@@ -2626,6 +2785,225 @@ function EditUserDialog({ user, onClose }: { user: UserSummary | null; onClose: 
           <div className="help">{isSelf ? "Ask another admin to change your role." : ROLE_META[role].description}</div>
         </div>
       </form>
+
+      <div style={{ display: "grid", gap: 12, marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <Shield size={14} color="var(--accent)" />
+            <span style={{ fontSize: 12.5, fontWeight: 600 }}>Access</span>
+          </div>
+          <div
+            className="surface-soft"
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: 9,
+              padding: "10px 12px",
+              borderColor: grantsRestricted ? "color-mix(in oklab, var(--accent) 35%, transparent)" : undefined,
+            }}
+          >
+            {grantsRestricted ? (
+              <Shield size={14} color="var(--accent)" style={{ marginTop: 1, flex: "none" }} />
+            ) : (
+              <ShieldCheck size={14} color="var(--muted)" style={{ marginTop: 1, flex: "none" }} />
+            )}
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {grantsRestricted ? "Limited to selected targets" : "Full fleet access"}
+              </div>
+              <div className="help" style={{ margin: "2px 0 0" }}>
+                {grantsLocked
+                  ? "Admins always see the whole fleet."
+                  : grantsRestricted
+                    ? grantParts.join(" · ")
+                    : "No grants selected. This account can see the whole fleet."}
+              </div>
+              {grantsLocked && grantParts.length > 0 ? (
+                <div className="help" style={{ margin: "2px 0 0" }}>
+                  Stored grants (not applied): {grantParts.join(" · ")}
+                </div>
+              ) : null}
+            </div>
+          </div>
+          <p className="help" style={{ margin: "6px 0 0" }}>
+            No grants means full fleet access. Adding any host, group, or stack restricts this user to the union of those targets, including every stack on granted hosts and groups. Admin role always keeps full fleet access.
+          </p>
+        </div>
+
+        {grantsLocked ? (
+          <div className="settings-warning">
+            <LockKeyhole size={14} style={{ marginTop: 1, flex: "none" }} />
+            <span>Grant limits are stored but not applied while this account is an admin.</span>
+          </div>
+        ) : null}
+
+        <div>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <span className="label" style={{ marginBottom: 0 }}>Host groups</span>
+            <span style={{ color: "var(--muted)", fontSize: 11 }}>{groupIds.length} selected</span>
+          </div>
+          {userGroups.isLoading ? (
+            <div className="help">Loading host groups…</div>
+          ) : !userGroups.data?.length ? (
+            <div className="help">No host groups defined yet.</div>
+          ) : (
+            <div className="surface-soft" style={{ display: "grid", gap: 2, padding: "8px 10px", maxHeight: 170, overflow: "auto" }}>
+              {userGroups.data.map((group) => (
+                <label
+                  key={group.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minHeight: 28,
+                    padding: "2px 3px",
+                    borderRadius: 6,
+                    cursor: grantsLocked ? "default" : "pointer",
+                    opacity: grantsLocked ? 0.6 : 1,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={groupIds.includes(group.id)}
+                    disabled={grantsLocked}
+                    onChange={() => setGroupIds((current) => toggleId(current, group.id))}
+                    style={{ width: 13, height: 13, accentColor: "var(--accent)", flex: "none" }}
+                  />
+                  <GroupColorDot color={group.color} />
+                  <span style={{ fontSize: 12.5, fontWeight: 550 }}>{group.name}</span>
+                  <span style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 10.5 }}>
+                    {group.hostCount} {group.hostCount === 1 ? "host" : "hosts"}
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <span className="label" style={{ marginBottom: 0 }}>Hosts</span>
+            <span style={{ color: "var(--muted)", fontSize: 11 }}>{hostIds.length} selected</span>
+          </div>
+          {userHosts.isLoading ? (
+            <div className="help">Loading hosts…</div>
+          ) : !userHosts.data?.length ? (
+            <div className="help">No hosts registered.</div>
+          ) : (
+            <div className="surface-soft" style={{ display: "grid", gap: 2, padding: "8px 10px", maxHeight: 170, overflow: "auto" }}>
+              {userHosts.data.map((host) => (
+                <label
+                  key={host.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minHeight: 28,
+                    padding: "2px 3px",
+                    borderRadius: 6,
+                    cursor: grantsLocked ? "default" : "pointer",
+                    opacity: grantsLocked ? 0.6 : 1,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={hostIds.includes(host.id)}
+                    disabled={grantsLocked}
+                    onChange={() => setHostIds((current) => toggleId(current, host.id))}
+                    style={{ width: 13, height: 13, accentColor: "var(--accent)", flex: "none" }}
+                  />
+                  <span style={{ fontSize: 12.5, fontWeight: 550 }}>{host.name}</span>
+                  <Badge tone={host.kind === "local" ? "accent" : "default"}>{host.kind === "local" ? "Manager" : "Worker"}</Badge>
+                  {host.groupName ? (
+                    <span style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 10.5 }}>{host.groupName}</span>
+                  ) : null}
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <span className="label" style={{ marginBottom: 0 }}>Stacks</span>
+            <span style={{ color: "var(--muted)", fontSize: 11 }}>{stackIds.length} selected</span>
+            {stacks.length > 5 ? (
+              <Input
+                id="edit-user-stack-filter"
+                value={stackFilter}
+                onChange={(event) => setStackFilter(event.target.value)}
+                placeholder="Filter stacks"
+                aria-label="Filter stacks"
+                style={{ marginLeft: "auto", width: "min(180px, 100%)", height: 26, fontSize: 11.5, padding: "0 8px" }}
+              />
+            ) : null}
+          </div>
+          {userStacks.isLoading ? (
+            <div className="help">Loading stacks…</div>
+          ) : !stacks.length ? (
+            <div className="help">No stacks indexed.</div>
+          ) : !visibleStacks.length ? (
+            <div className="help">No stacks match "{stackFilter.trim()}".</div>
+          ) : (
+            <div className="surface-soft" style={{ display: "grid", gap: 2, padding: "8px 10px", maxHeight: 170, overflow: "auto" }}>
+              {visibleStacks.map((stack) => (
+                <label
+                  key={stack.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minHeight: 28,
+                    padding: "2px 3px",
+                    borderRadius: 6,
+                    cursor: grantsLocked ? "default" : "pointer",
+                    opacity: grantsLocked ? 0.6 : 1,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={stackIds.includes(stack.id)}
+                    disabled={grantsLocked}
+                    onChange={() => setStackIds((current) => toggleId(current, stack.id))}
+                    style={{ width: 13, height: 13, accentColor: "var(--accent)", flex: "none" }}
+                  />
+                  <span style={{ fontSize: 12.5, fontWeight: 550 }}>{stack.displayName}</span>
+                  <span style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 10.5 }}>{stack.hostName}</span>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {grantError ? (
+          <div role="alert" style={{ padding: "9px 11px", borderRadius: 9, border: "1px solid color-mix(in oklab, var(--danger) 35%, transparent)", background: "var(--danger-soft)", color: "var(--danger)", fontSize: 12 }}>
+            {grantError}
+          </div>
+        ) : null}
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            onClick={() => void saveGrants()}
+            loading={updateGrants.isPending}
+            disabled={grantsLocked || !grantsDirty || updateGrants.isPending}
+          >
+            Save access
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={clearGrants}
+            disabled={grantsLocked || grantParts.length === 0 || updateGrants.isPending}
+          >
+            Clear grants
+          </Button>
+          {grantsDirty && !grantsLocked ? <span className="help" style={{ margin: 0 }}>Unsaved access changes</span> : null}
+        </div>
+      </div>
     </Dialog>
   );
 }
@@ -3330,12 +3708,14 @@ function CreateKeyFlow({
   onClose: () => void;
 }) {
   const createKey = useCreateKey();
+  const hostGroups = useHostGroups();
   const toast = useToast();
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<string[]>([]);
   const [expiry, setExpiry] = useState("");
   const [hostTargets, setHostTargets] = useState("");
   const [stackTargets, setStackTargets] = useState("");
+  const [groupIds, setGroupIds] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [created, setCreated] = useState<ApiKeyCreated | null>(null);
 
@@ -3346,6 +3726,7 @@ function CreateKeyFlow({
     setExpiry("");
     setHostTargets("");
     setStackTargets("");
+    setGroupIds([]);
     setFormError(null);
     createKey.reset();
     // initialScopes is a stable constant owned by the page.
@@ -3411,6 +3792,7 @@ function CreateKeyFlow({
         scopes: ALL_SCOPES.filter((scope) => scopes.includes(scope)),
         hostIds: parseTargets(hostTargets),
         stackIds: parseTargets(stackTargets),
+        groupIds,
         expiresAt,
       });
       const result = normalizeCreatedKey(response);
@@ -3570,11 +3952,45 @@ function CreateKeyFlow({
             </div>
           </div>
 
+          <div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+              <span className="label" style={{ marginBottom: 0 }}>Host groups (optional)</span>
+              <span style={{ color: "var(--muted)", fontSize: 11 }}>{groupIds.length} selected</span>
+            </div>
+            {hostGroups.isLoading ? (
+              <div className="help">Loading host groups…</div>
+            ) : !hostGroups.data?.length ? (
+              <div className="help">No host groups defined yet.</div>
+            ) : (
+              <div className="surface-soft" style={{ display: "grid", gap: 2, padding: "8px 10px", maxHeight: 160, overflow: "auto" }}>
+                {hostGroups.data.map((group) => (
+                  <label
+                    key={group.id}
+                    style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 28, padding: "2px 3px", borderRadius: 6, cursor: "pointer" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={groupIds.includes(group.id)}
+                      onChange={() => setGroupIds((current) => toggleId(current, group.id))}
+                      style={{ width: 13, height: 13, accentColor: "var(--accent)", flex: "none" }}
+                    />
+                    <GroupColorDot color={group.color} />
+                    <span style={{ fontSize: 12.5, fontWeight: 550 }}>{group.name}</span>
+                    <span style={{ marginLeft: "auto", color: "var(--muted)", fontSize: 10.5 }}>
+                      {group.hostCount} {group.hostCount === 1 ? "host" : "hosts"}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="surface-soft" style={{ padding: "9px 11px", display: "flex", alignItems: "flex-start", gap: 8 }}>
             <Shield size={14} color="var(--muted)" style={{ marginTop: 1, flex: "none" }} />
             <div className="help" style={{ margin: 0 }}>
-              Targets narrow a key to specific hosts and stacks. Leave both blank to allow every target. IDs are shown on
-              the hosts and stacks pages.
+              Host and group targets limit the key to those hosts. Group membership resolves live as hosts join or leave
+              groups. Stack targets apply in addition to host and group targets. Leave every target blank to allow every
+              target. Host and stack IDs are shown on the hosts and stacks pages.
             </div>
           </div>
         </div>
@@ -3740,21 +4156,44 @@ function KeyScopes({ scopes }: { scopes: string[] }) {
 }
 
 function KeyTargets({ apiKey }: { apiKey: ApiKeySummary }) {
+  const hostIds = apiKey.hostIds ?? [];
+  const groupIds = apiKey.groupIds ?? [];
+  const stackIds = apiKey.stackIds ?? [];
   return (
     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+      {hostIds.length ? (
+        <span
+          className="chip"
+          title={hostIds.join(", ")}
+          style={{ height: 19, padding: "0 6px", fontSize: 9.5 }}
+        >
+          {`${hostIds.length} host${hostIds.length === 1 ? "" : "s"}`}
+        </span>
+      ) : null}
+      {groupIds.length ? (
+        <span
+          className="chip"
+          title={groupIds.join(", ")}
+          style={{ height: 19, padding: "0 6px", fontSize: 9.5 }}
+        >
+          {`${groupIds.length} group${groupIds.length === 1 ? "" : "s"}`}
+        </span>
+      ) : null}
+      {!hostIds.length && !groupIds.length ? (
+        <span
+          className="chip"
+          title="Not restricted by host"
+          style={{ height: 19, padding: "0 6px", fontSize: 9.5 }}
+        >
+          All hosts
+        </span>
+      ) : null}
       <span
         className="chip"
-        title={apiKey.hostIds.length ? apiKey.hostIds.join(", ") : "Not restricted by host"}
+        title={stackIds.length ? stackIds.join(", ") : "Not restricted by stack"}
         style={{ height: 19, padding: "0 6px", fontSize: 9.5 }}
       >
-        {apiKey.hostIds.length ? `${apiKey.hostIds.length} host${apiKey.hostIds.length === 1 ? "" : "s"}` : "All hosts"}
-      </span>
-      <span
-        className="chip"
-        title={apiKey.stackIds.length ? apiKey.stackIds.join(", ") : "Not restricted by stack"}
-        style={{ height: 19, padding: "0 6px", fontSize: 9.5 }}
-      >
-        {apiKey.stackIds.length ? `${apiKey.stackIds.length} stack${apiKey.stackIds.length === 1 ? "" : "s"}` : "All stacks"}
+        {stackIds.length ? `${stackIds.length} stack${stackIds.length === 1 ? "" : "s"}` : "All stacks"}
       </span>
     </div>
   );
@@ -3957,9 +4396,62 @@ function formatExpiry(value: string) {
 
 function describeTargets(apiKey: ApiKeySummary) {
   const parts: string[] = [];
-  if (apiKey.hostIds.length) parts.push(`${apiKey.hostIds.length} host${apiKey.hostIds.length === 1 ? "" : "s"}`);
-  if (apiKey.stackIds.length) parts.push(`${apiKey.stackIds.length} stack${apiKey.stackIds.length === 1 ? "" : "s"}`);
-  return parts.length ? parts.join(", ") : "All hosts and stacks";
+  const hostIds = apiKey.hostIds ?? [];
+  const groupIds = apiKey.groupIds ?? [];
+  const stackIds = apiKey.stackIds ?? [];
+  if (hostIds.length) parts.push(`${hostIds.length} host${hostIds.length === 1 ? "" : "s"}`);
+  if (groupIds.length) parts.push(`${groupIds.length} group${groupIds.length === 1 ? "" : "s"}`);
+  if (stackIds.length) parts.push(`${stackIds.length} stack${stackIds.length === 1 ? "" : "s"}`);
+  return parts.length ? parts.join(", ") : "Full fleet";
+}
+
+type GrantSelection = {
+  hostIds: string[];
+  stackIds: string[];
+  groupIds: string[];
+};
+
+function grantCounts(grants: Pick<UserGrantSummary, "hostIds" | "stackIds" | "groupIds">): string[] {
+  const parts: string[] = [];
+  if (grants.hostIds.length) parts.push(`${grants.hostIds.length} host${grants.hostIds.length === 1 ? "" : "s"}`);
+  if (grants.groupIds.length) parts.push(`${grants.groupIds.length} group${grants.groupIds.length === 1 ? "" : "s"}`);
+  if (grants.stackIds.length) parts.push(`${grants.stackIds.length} stack${grants.stackIds.length === 1 ? "" : "s"}`);
+  return parts;
+}
+
+function grantTableSummary(grants: UserGrantSummary, groups: HostGroupSummary[]): string {
+  const parts: string[] = [];
+  if (grants.hostIds.length) parts.push(`${grants.hostIds.length} host${grants.hostIds.length === 1 ? "" : "s"}`);
+  if (grants.groupIds.length) {
+    const names = grants.groupIds
+      .map((id) => groups.find((group) => group.id === id)?.name)
+      .filter((name): name is string => Boolean(name));
+    if (names.length === grants.groupIds.length && names.length <= 2) {
+      parts.push(names.length === 1 ? `${names[0]} group` : `${names.join(", ")} groups`);
+    } else {
+      parts.push(`${grants.groupIds.length} group${grants.groupIds.length === 1 ? "" : "s"}`);
+    }
+  }
+  if (grants.stackIds.length) parts.push(`${grants.stackIds.length} stack${grants.stackIds.length === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
+function grantIdTitle(grants: UserGrantSummary): string {
+  const lines: string[] = [];
+  if (grants.hostIds.length) lines.push(`Hosts: ${grants.hostIds.join(", ")}`);
+  if (grants.groupIds.length) lines.push(`Groups: ${grants.groupIds.join(", ")}`);
+  if (grants.stackIds.length) lines.push(`Stacks: ${grants.stackIds.join(", ")}`);
+  return lines.join("\n");
+}
+
+function sameIdSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(b);
+  return a.every((id) => set.has(id));
+}
+
+function toggleId(current: string[], id: string): string[] {
+  return current.includes(id) ? current.filter((value) => value !== id) : [...current, id];
 }
 
 function errorMessage(error: unknown, fallback: string) {

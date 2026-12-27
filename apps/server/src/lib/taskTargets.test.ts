@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_TASK_UPDATE_OPTIONS } from "@shared/tasks.ts";
+import type { ActorAccess } from "./security.ts";
 import type { TaskTargetHost, TaskTargetStack } from "./taskTargets.ts";
 import { buildTaskTargetViews, taskTargetWarnings } from "./taskTargets.ts";
 
 const hosts: TaskTargetHost[] = [
-  { id: "host-local", name: "core", kind: "local", status: "online" },
-  { id: "host-worker", name: "lxc-media", kind: "worker", status: "online" },
+  { id: "host-local", name: "core", kind: "local", status: "online", groupId: null },
+  { id: "host-worker", name: "lxc-media", kind: "worker", status: "online", groupId: "group-media" },
 ];
 
 const stacks: TaskTargetStack[] = [
@@ -14,6 +15,24 @@ const stacks: TaskTargetStack[] = [
   { id: "cetus-worker", hostId: "host-worker", name: "cetus-worker", projectName: "cetus-worker", displayName: "Cetus Worker", status: "running" },
   { id: "excluded", hostId: "host-local", name: "spare", projectName: "spare", displayName: "Spare", status: "unknown" },
 ];
+
+const keyAccess = (hostIds: string[], stackIds: string[] = []): ActorAccess => ({
+  kind: "key",
+  restricted: hostIds.length > 0 || stackIds.length > 0,
+  hostRestricted: hostIds.length > 0,
+  stackRestricted: stackIds.length > 0,
+  allowedHostIds: hostIds,
+  allowedStackIds: stackIds,
+});
+
+const userAccess = (hostIds: string[], stackIds: string[]): ActorAccess => ({
+  kind: "user",
+  restricted: true,
+  hostRestricted: true,
+  stackRestricted: true,
+  allowedHostIds: hostIds,
+  allowedStackIds: stackIds,
+});
 
 function task(overrides: Partial<Parameters<typeof buildTaskTargetViews>[0]["task"]> = {}) {
   return {
@@ -147,23 +166,143 @@ describe("task target resolution", () => {
     expect(views[0].excludedServices).toEqual([]);
   });
 
-  test("restricted keys cannot resolve all-mode tasks and see disallowed selections as unavailable", () => {
+  test("group mode resolves live group hosts and includeUngrouped", () => {
+    const grouped = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+    });
+    expect(grouped.map((view) => view.displayName)).toEqual(["Cetus Worker", "Media"]);
+
+    const ungrouped = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: [], includeUngrouped: true }),
+      savedTargets: [],
+      stacks,
+      hosts: hosts.map((host) => host.id === "host-local" ? { ...host, groupId: null } : host),
+    });
+    expect(ungrouped.map((view) => view.displayName)).toEqual(["Arrs", "Spare"]);
+
+    const both = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"], includeUngrouped: true, excludeStackIds: ["excluded"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+    });
+    expect(both.map((view) => view.displayName)).toEqual(["Arrs", "Cetus Worker", "Media"]);
+  });
+
+  test("group mode applies exclusions and Cetus lifecycle exclusion", () => {
+    const update = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"], excludeStackIds: ["b"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+    });
+    expect(update.map((view) => view.stackId)).toEqual(["cetus-worker"]);
+
+    const lifecycleTask = task({
+      action: "restart",
+      targetMode: "group",
+      groupIds: ["group-media"],
+      updateOptions: null,
+    });
+    const lifecycle = buildTaskTargetViews({
+      task: lifecycleTask,
+      savedTargets: [],
+      stacks,
+      hosts,
+    });
+    expect(lifecycle.map((view) => view.displayName)).toEqual(["Media"]);
+    expect(taskTargetWarnings(lifecycleTask, lifecycle, 1))
+      .toContain("1 Cetus stack excluded from group tasks.");
+
+    const empty = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: [], includeUngrouped: false }),
+      savedTargets: [],
+      stacks,
+      hosts,
+    });
+    expect(empty).toEqual([]);
+    expect(taskTargetWarnings(task({ targetMode: "group" }), empty, 0))
+      .toContain("No stacks match this task.");
+  });
+
+  test("group mode marks offline workers unavailable", () => {
+    const offlineHosts = hosts.map((host) => host.id === "host-worker" ? { ...host, status: "offline" } : host);
+    const views = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"] }),
+      savedTargets: [],
+      stacks,
+      hosts: offlineHosts,
+    });
+    expect(views).toHaveLength(2);
+    expect(views.every((view) => !view.available && view.reason === "Worker is offline.")).toBe(true);
+  });
+
+  test("group mode filters restricted user stacks and hides restricted keys", () => {
+    const userViews = buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+      access: userAccess(["host-worker"], ["b"]),
+    });
+    expect(userViews.map((view) => view.stackId)).toEqual(["b"]);
+
+    expect(buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+      access: userAccess(["host-local"], ["a"]),
+    })).toEqual([]);
+
+    expect(buildTaskTargetViews({
+      task: task({ targetMode: "group", groupIds: ["group-media"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+      access: keyAccess(["host-worker"]),
+    })).toEqual([]);
+  });
+
+  test("restricted access filters all-mode stacks and marks selections unavailable", () => {
     expect(buildTaskTargetViews({
       task: task(),
       savedTargets: [],
       stacks,
       hosts,
-      restrictions: { hostIds: ["host-local"], stackIds: [] },
+      access: keyAccess(["host-local"]),
     })).toEqual([]);
 
-    const views = buildTaskTargetViews({
+    const userAll = buildTaskTargetViews({
+      task: task({ excludeStackIds: ["excluded"] }),
+      savedTargets: [],
+      stacks,
+      hosts,
+      access: userAccess(["host-local"], ["a"]),
+    });
+    expect(userAll.map((view) => view.stackId)).toEqual(["a"]);
+
+    const keyViews = buildTaskTargetViews({
       task: task({ targetMode: "selected" }),
       savedTargets: [{ stackId: "b" }],
       stacks,
       hosts,
-      restrictions: { hostIds: ["host-local"], stackIds: [] },
+      access: keyAccess(["host-local"]),
     });
-    expect(views[0].available).toBe(false);
-    expect(views[0].reason).toContain("restricted");
+    expect(keyViews[0].available).toBe(false);
+    expect(keyViews[0].reason).toBe("This key is restricted to other hosts or stacks.");
+
+    const userViews = buildTaskTargetViews({
+      task: task({ targetMode: "selected" }),
+      savedTargets: [{ stackId: "b" }],
+      stacks,
+      hosts,
+      access: userAccess(["host-local"], ["a"]),
+    });
+    expect(userViews[0].available).toBe(false);
+    expect(userViews[0].reason).toBe("This task is outside your access.");
   });
 });

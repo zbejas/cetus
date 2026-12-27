@@ -10,6 +10,7 @@ Read the subsystem doc for the area you are touching. The knowledge base starts 
 |---|---|---|
 | [`docs/README.md`](docs/README.md) | Documentation index, reading paths, writing rules | Finding the right doc |
 | [`docs/architecture.md`](docs/architecture.md) | Topology, request flow, data ownership, auth, schedulers, frontend routes | Starting any broad work or tracing a request |
+| [`docs/host-groups.md`](docs/host-groups.md) | Host groups, grouped fleet views, group actions, group task targets, group-scoped keys, registries, and grants | Working on host organization, grouped views, or group-scoped access |
 | [`docs/development.md`](docs/development.md) | Local setup, commands, test gates, change workflow, common change map | Setting up the repo or running verification |
 | [`docs/api.md`](docs/api.md) | REST, OpenAPI, the API explorer, MCP tools, scopes, errors | Calling the API or changing routes and tools |
 | [`docs/backups.md`](docs/backups.md) | Backup contents, schedule, retention, download, restore | Changing backup or restore behavior |
@@ -72,7 +73,7 @@ Add `bun run test:e2e` when Docker and local test stacks are available. Run `bun
 
 ## Architecture at a glance
 
-The manager is the only public HTTP surface. It serves the SPA, REST API, MCP, and the worker WebSocket. Workers dial out; no inbound worker ports. Stack files stay on disk under the stacks directory. SQLite stores the index, users, settings, tasks, operations, audit, and sealed secrets.
+The manager is the only public HTTP surface. It serves the SPA, REST API, MCP, and the worker WebSocket. Workers dial out; no inbound worker ports. Stack files stay on disk under the stacks directory. SQLite stores the index, host groups, users, grants, settings, tasks, operations, audit, and sealed secrets.
 
 ```text
 Browser -> Bun :3000 -> /api/*, /mcp, /api/ws/worker, dist/web

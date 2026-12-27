@@ -15,6 +15,7 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 | Doc | Covers | Read when |
 |---|---|---|
 | [architecture.md](architecture.md) | Manager and worker topology, request flow, data ownership, auth, schedulers, frontend routes | Starting any broad work or tracing a request |
+| [host-groups.md](host-groups.md) | Host groups, grouped fleet views, group actions, group task targets, group-scoped keys, registries, and user grants | Working on host organization, grouped views, or group-scoped access |
 | [development.md](development.md) | Local setup, commands, test gates, change workflow, common change map | Setting up the repo or running verification |
 | [api.md](api.md) | REST conventions, OpenAPI and the API explorer, MCP tools, scopes, errors | Calling the API or changing routes and tools |
 | [backups.md](backups.md) | Backup contents, schedule, retention, download, restore, restart boundary | Changing backup or restore behavior |
@@ -34,6 +35,7 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 | New to the project | Root [README](../README.md), then [architecture.md](architecture.md), then [development.md](development.md) |
 | Building the backend | [architecture.md](architecture.md), then [api.md](api.md), then [decisions.md](decisions.md) |
 | Building scheduling or automation | [architecture.md](architecture.md), then [tasks.md](tasks.md), then [updates.md](updates.md) |
+| Working on host organization or groups | [architecture.md](architecture.md), then [host-groups.md](host-groups.md), then [settings.md](settings.md) |
 | Building the UI | [architecture.md](architecture.md), then [development.md](development.md), then the page under `apps/web/src/pages/` |
 | Operating a deployment | [settings.md](settings.md), then [backups.md](backups.md), then the manager and worker compose files |
 | Connecting a worker | [worker.md](worker.md), then [architecture.md](architecture.md) |
@@ -56,6 +58,7 @@ Cetus is a compose-native fleet control plane for homelabs. This index maps the 
 - [Root README](../README.md)
 - [Agent guide](../AGENTS.md)
 - [Architecture](architecture.md)
+- [Host groups](host-groups.md)
 - [Development](development.md)
 - [API and MCP](api.md)
 - [Backups](backups.md)

@@ -43,6 +43,17 @@ export function compareVersions(left: string, right: string) {
   return 0;
 }
 
+export function hostGroupFields(groupId: string | null | undefined): {
+  groupId: string | null;
+  groupName: string | null;
+  groupColor: string | null;
+} {
+  if (!groupId) return { groupId: null, groupName: null, groupColor: null };
+  const group = db.select().from(schema.hostGroup).where(eq(schema.hostGroup.id, groupId)).get();
+  if (!group) return { groupId: null, groupName: null, groupColor: null };
+  return { groupId: group.id, groupName: group.name, groupColor: group.color };
+}
+
 export function hostRowToSummary(row: HostRow, counts?: {
   stacks?: number;
   running?: number;
@@ -54,6 +65,7 @@ export function hostRowToSummary(row: HostRow, counts?: {
   diskTotal?: number | null;
 }): HostSummary {
   const info = hostInfo(row);
+  const group = hostGroupFields(row.groupId);
   const cetusVersion = row.kind === "local"
     ? config.version
     : typeof info.cetusVersion === "string" ? info.cetusVersion : null;
@@ -66,6 +78,7 @@ export function hostRowToSummary(row: HostRow, counts?: {
     name: row.name,
     slug: row.slug,
     kind: row.kind,
+    ...group,
     localAddress: typeof info.localAddress === "string" ? info.localAddress : null,
     status: row.status,
     cetusVersion,

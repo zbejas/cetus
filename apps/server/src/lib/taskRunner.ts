@@ -22,9 +22,10 @@ import {
   startComposeOperation,
   type UpdateRunConfig,
 } from "./operations.ts";
+import { getTaskOwnerAccess } from "./security.ts";
 import { isCetusLifecycleTarget } from "./selfInfo.ts";
 import { getServicesForStack, getStackRow, invalidateStackCache } from "./stacks.ts";
-import { isoOrNull, savedTargetsFromRows, taskUpdateOptionsFromRow } from "./taskConfig.ts";
+import { isoOrNull, savedGroupIdsFromRows, savedTargetsFromRows, taskUpdateOptionsFromRow } from "./taskConfig.ts";
 import { resolveTaskTargetsDetailed } from "./taskTargets.ts";
 import { computeTaskNextRun, type TaskScheduleSource } from "./taskSchedule.ts";
 import { markUpdateApplied, pendingUpdateServices, readUpdateCheck } from "./updateCheckState.ts";
@@ -492,12 +493,18 @@ export async function executeTaskRun(runId: string, actor: Actor = SCHEDULER_ACT
       .where(eq(schema.taskTarget.taskId, task.id))
       .all();
     const savedTargets = savedTargetsFromRows(savedRows);
+    const groupRows = db.select().from(schema.taskGroup)
+      .where(eq(schema.taskGroup.taskId, task.id))
+      .all();
+    const groupIds = savedGroupIdsFromRows(groupRows);
     const resolution = resolveTaskTargetsDetailed({
       action: task.action,
       targetMode: task.targetMode,
       excludeStackIds: parseIds(task.excludeStackIds),
+      groupIds,
+      includeUngrouped: Boolean(task.includeUngrouped),
       updateOptions: taskUpdateOptionsFromRow(task),
-    }, savedTargets);
+    }, savedTargets, getTaskOwnerAccess(task.createdById));
 
     const targetRows: TaskRunTargetRow[] = [];
     const views = new Map<string, TaskTargetView>();

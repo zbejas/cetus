@@ -9,23 +9,30 @@ import * as schema from "../db/schema.ts";
 import { auth, seedAdminFromEnvironment } from "../auth.ts";
 import { config, trustedOrigins } from "../config.ts";
 import { ALL_SCOPES, ROLE_SCOPES, hasScope } from "@shared/scopes.ts";
-import { isPaletteId } from "@shared/palettes.ts";
-import type { Actor, AuditEntry, BulkUpdateResult, MaintenanceInput, OperationType, Role, StackMetadata, UpdateCheckFailure, WorkerUpdateBulkResult } from "@shared/types.ts";
+import { isPaletteId, type PaletteId } from "@shared/palettes.ts";
+import { GROUP_COLORS, type GroupColor } from "@shared/hostGroups.ts";
+import { DEFAULT_USER_UI_PREFERENCES, type Actor, type AuditEntry, type BulkUpdateResult, type GroupActionItem, type GroupActionResult, type MaintenanceInput, type OperationType, type Role, type StackMetadata, type StackSummary, type UpdateCheckFailure, type UserUiPreferences, type WorkerUpdateBulkResult } from "@shared/types.ts";
 import { ApiError, jsonError } from "../lib/errors.ts";
 import { apiDocsClient, apiDocsHtml } from "../lib/apiDocs.ts";
 import {
   actorCanTarget,
   createApiKey,
   deleteInactiveApiKey,
+  filterAuditForAccess,
+  filterHostsForAccess,
+  filterStacksForAccess,
   getActor,
+  getActorAccess,
   getClientIp,
   getSessionUser,
+  getUserGrantSummary,
   listApiKeys,
   pruneRevokedApiKeys,
   recordAudit,
   requireActor,
   requireScope,
   revokeApiKey,
+  setUserGrants,
 } from "../lib/security.ts";
 import {
   composeLogs,
@@ -57,7 +64,7 @@ import {
 } from "../lib/updateQueue.ts";
 import { createBackup, deleteBackup, getBackup, listBackups, recoverInterruptedBackups, stageRestore } from "../lib/backups.ts";
 import { checkStackForUpdates, checkStacksForUpdates, clearUpdateCheck, listUpdateChecks, markUpdateApplied, readUpdateCheck } from "../lib/updateCheckState.ts";
-import { getUserPalette, setUserPalette } from "../lib/preferences.ts";
+import { getUserPalette, getUserUiPreferences, setUserPalette, setUserUiPreferences } from "../lib/preferences.ts";
 import {
   createInviteRecord,
   findValidInvite,
@@ -84,6 +91,18 @@ import {
   LOCAL_HOST_ID,
 } from "../lib/hosts.ts";
 import { isCetusWorkerStackName } from "../lib/cetusWorker.ts";
+import {
+  createHostGroup,
+  deleteHostGroup,
+  getHostGroupRow,
+  hostGroupImpact,
+  hostIdsForGroup,
+  listHostGroups,
+  reorderHostGroups,
+  setHostGroup,
+  updateHostGroup,
+  validateGroupIds,
+} from "../lib/hostGroups.ts";
 import { isRateLimitError, pullRateLimitBackoffMinutes, registryForImage } from "../lib/rateLimit.ts";
 import { loadComposeServices, parseComposeServicesFromText, resolveUpdateComposeArgs } from "../lib/composeConfig.ts";
 import {
@@ -126,7 +145,7 @@ import {
 } from "../lib/tasks.ts";
 import { migrateAutoUpdateSchedules } from "../lib/taskMigration.ts";
 import { startTaskScheduler } from "../lib/taskScheduler.ts";
-import { initializeSelfInfo } from "../lib/selfInfo.ts";
+import { initializeSelfInfo, isCetusLifecycleTarget } from "../lib/selfInfo.ts";
 import { getStats, refreshStats, startStatsSampler } from "../lib/docker.ts";
 import {
   addPendingWorker,
@@ -260,59 +279,33 @@ async function setUserPassword(userId: string, password: string) {
   }
 }
 
-function keyRestrictions(actor: Actor) {
-  if (actor.type !== "key") return { hostIds: [], stackIds: [] };
-  const row = db.select().from(schema.apiKey).where(eq(schema.apiKey.id, actor.id)).get();
-  if (!row) return { hostIds: [], stackIds: [] };
-  try {
-    return {
-      hostIds: JSON.parse(row.hostIds) as string[],
-      stackIds: JSON.parse(row.stackIds) as string[],
-    };
-  } catch {
-    return { hostIds: [], stackIds: [] };
-  }
-}
-
 function assertTarget(actor: Actor, hostId?: string | null, stackId?: string | null) {
-  if (!actorCanTarget(actor, { hostId, stackId }, keyRestrictions(actor))) {
-    throw new ApiError(403, "target_forbidden", "This key is restricted to other hosts or stacks.");
+  if (!actorCanTarget(actor, { hostId, stackId })) {
+    throw new ApiError(403, "target_forbidden", "This actor is restricted to other hosts or stacks.");
   }
 }
 
 function assertInstanceTarget(actor: Actor) {
-  if (actor.type !== "key") return;
-  const restrictions = keyRestrictions(actor);
-  if (restrictions.hostIds.length > 0 || restrictions.stackIds.length > 0) {
-    throw new ApiError(403, "target_forbidden", "Instance backups are not available to a host- or stack-restricted key.");
+  const access = getActorAccess(actor);
+  if (access.restricted) {
+    throw new ApiError(403, "target_forbidden", "Instance backups are not available to a host- or stack-restricted actor.");
   }
 }
 
 function filterHostsForActor(actor: Actor, hosts: Awaited<ReturnType<typeof listHosts>>) {
-  if (actor.type !== "key") return hosts;
-  const restrictions = keyRestrictions(actor);
-  if (restrictions.hostIds.length === 0) return hosts;
-  return hosts.filter((host) => restrictions.hostIds.includes(host.id));
+  return filterHostsForAccess(getActorAccess(actor), hosts);
 }
 
-function filterStacksForActor(actor: Actor, stacks: Awaited<ReturnType<typeof listStacks>>) {
-  if (actor.type !== "key") return stacks;
-  const restrictions = keyRestrictions(actor);
-  return stacks.filter((stack) => {
-    if (restrictions.hostIds.length > 0 && !restrictions.hostIds.includes(stack.hostId)) return false;
-    if (restrictions.stackIds.length > 0 && !restrictions.stackIds.includes(stack.id)) return false;
-    return true;
-  });
+function filterStacksForActor(
+  actor: Actor,
+  stacks: Awaited<ReturnType<typeof listStacks>>,
+  access = getActorAccess(actor),
+) {
+  return filterStacksForAccess(access, stacks);
 }
 
 function filterAuditForActor(actor: Actor, entries: AuditEntry[]) {
-  if (actor.type !== "key") return entries;
-  const restrictions = keyRestrictions(actor);
-  return entries.filter((entry) => {
-    if (restrictions.hostIds.length > 0 && entry.hostId && !restrictions.hostIds.includes(entry.hostId)) return false;
-    if (restrictions.stackIds.length > 0 && entry.stackId && !restrictions.stackIds.includes(entry.stackId)) return false;
-    return true;
-  });
+  return filterAuditForAccess(getActorAccess(actor), entries);
 }
 
 function redactStackDetail<T extends { env: string } | null>(actor: Actor, detail: T): T {
@@ -799,6 +792,88 @@ const mcpTools = [
     mode: "write",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "list_host_groups",
+    description: "List host groups with host and stack counts visible to this actor.",
+    scope: "hosts:read",
+    mode: "read",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "create_host_group",
+    description: "Create a host group. Requires mcp:write and hosts:write.",
+    scope: "hosts:write",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 80 },
+        color: { type: "string", enum: [...GROUP_COLORS] },
+        position: { type: "number", minimum: 0 },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "update_host_group",
+    description: "Update a host group's name, color, or position. Requires mcp:write and hosts:write.",
+    scope: "hosts:write",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: {
+        groupId: { type: "string" },
+        name: { type: "string", minLength: 1, maxLength: 80 },
+        color: { type: "string", enum: [...GROUP_COLORS] },
+        position: { type: "number", minimum: 0 },
+      },
+      required: ["groupId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "delete_host_group",
+    description: "Delete a host group. Hosts become ungrouped and group references are removed. Requires mcp:write and hosts:write.",
+    scope: "hosts:write",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: { groupId: { type: "string" } },
+      required: ["groupId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "assign_host_group",
+    description: "Assign a host to a host group, or pass null to ungroup it. Requires mcp:write and hosts:write.",
+    scope: "hosts:write",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string" },
+        groupId: { type: ["string", "null"] },
+      },
+      required: ["hostId", "groupId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_host_group_action",
+    description: "Start, stop, restart, or update the visible stacks in a host group, or in ungrouped. Requires mcp:write and stacks:deploy, or updates:apply for update.",
+    scope: "stacks:deploy",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: {
+        groupId: { type: "string", description: "Host group id or ungrouped." },
+        action: { type: "string", enum: ["start", "stop", "restart", "update"] },
+      },
+      required: ["groupId", "action"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 function mcpStack(actor: Actor, stackId: unknown) {
@@ -816,8 +891,9 @@ function mcpLimit(value: unknown, fallback: number) {
 
 function filterUpdateQueueForActor(actor: Actor) {
   const view = listUpdateQueue();
+  const access = getActorAccess(actor);
   const allowed = (entry: (typeof view.active)[number]) =>
-    actorCanTarget(actor, { hostId: entry.hostId, stackId: entry.stackId }, keyRestrictions(actor));
+    actorCanTarget(actor, { hostId: entry.hostId, stackId: entry.stackId }, access);
   return {
     active: view.active.filter(allowed),
     recent: view.recent.filter(allowed),
@@ -825,26 +901,35 @@ function filterUpdateQueueForActor(actor: Actor) {
   };
 }
 
-async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<BulkUpdateResult> {
-  const stacks = filterStacksForActor(actor, await listStacks());
-  const started: BulkUpdateResult["started"] = [];
-  const queued: BulkUpdateResult["queued"] = [];
-  const skipped: BulkUpdateResult["skipped"] = [];
+async function applyStacksForUpdate(actor: Actor, stacks: StackSummary[]): Promise<GroupActionResult> {
+  const access = getActorAccess(actor);
+  const started: GroupActionItem[] = [];
+  const queued: GroupActionItem[] = [];
+  const skipped: GroupActionItem[] = [];
   const pending: Array<{ stackId: string; config: ReturnType<typeof manualUpdateRunConfig> }> = [];
-  const names = new Map<string, string>();
+  const byId = new Map<string, { stackId: string; stackName: string; hostId: string; hostName: string }>();
   const seen = new Set<string>();
 
   for (const stack of stacks) {
     if (!stack.updateAvailable || seen.has(stack.id)) continue;
     seen.add(stack.id);
-    names.set(stack.id, stack.displayName);
+    const base = {
+      stackId: stack.id,
+      stackName: stack.displayName,
+      hostId: stack.hostId,
+      hostName: stack.hostName,
+    };
+    byId.set(stack.id, base);
     const row = getStackRow(stack.id);
     if (!row) {
-      skipped.push({ stackId: stack.id, stackName: stack.displayName, reason: "Stack is no longer indexed." });
+      skipped.push({ ...base, reason: "Stack is no longer indexed." });
       continue;
     }
-    if (!actorCanTarget(actor, { hostId: row.hostId, stackId: row.id }, keyRestrictions(actor))) {
-      skipped.push({ stackId: stack.id, stackName: stack.displayName, reason: "Key is restricted to another target." });
+    if (!actorCanTarget(actor, { hostId: row.hostId, stackId: row.id }, access)) {
+      skipped.push({
+        ...base,
+        reason: access.kind === "key" ? "Key is restricted to another target." : "Target is outside your access.",
+      });
       continue;
     }
     const running = db.select().from(schema.operation).where(and(
@@ -852,7 +937,7 @@ async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<Bul
       eq(schema.operation.status, "running"),
     )).get();
     if (running) {
-      skipped.push({ stackId: stack.id, stackName: stack.displayName, reason: "Another operation is already running." });
+      skipped.push({ ...base, reason: "Another operation is already running." });
       continue;
     }
     const config = manualUpdateRunConfig();
@@ -863,8 +948,7 @@ async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<Bul
     ) ?? false;
     if (!actionable) {
       skipped.push({
-        stackId: stack.id,
-        stackName: stack.displayName,
+        ...base,
         reason: "Only excluded services have updates.",
       });
       continue;
@@ -877,30 +961,151 @@ async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<Bul
   for (const id of enqueued.ids) {
     const entry = getUpdateQueueEntry(id);
     if (!entry) continue;
+    const item = {
+      stackId: entry.stackId,
+      stackName: entry.displayName,
+      hostId: entry.hostId,
+      hostName: entry.hostName,
+    };
     if (entry.status === "running" && entry.operationId) {
-      started.push({ stackId: entry.stackId, stackName: entry.displayName, operationId: entry.operationId });
+      started.push({ ...item, operationId: entry.operationId });
     } else if (entry.status === "queued") {
-      queued.push({ stackId: entry.stackId, stackName: entry.displayName, queueId: entry.id });
+      queued.push({ ...item, queueId: entry.id });
     } else if (entry.error) {
-      skipped.push({ stackId: entry.stackId, stackName: entry.displayName, reason: entry.error });
+      skipped.push({ ...item, reason: entry.error });
     }
   }
   for (const stackId of enqueued.skipped) {
+    const base = byId.get(stackId);
     skipped.push({
       stackId,
-      stackName: names.get(stackId) ?? stackId,
+      stackName: base?.stackName ?? stackId,
+      hostId: base?.hostId ?? "",
+      hostName: base?.hostName ?? "",
       reason: "This stack is already in the update queue.",
     });
   }
+  return { started, queued, skipped };
+}
 
+async function applyVisibleUpdates(actor: Actor, request?: Request): Promise<BulkUpdateResult> {
+  const stacks = filterStacksForActor(actor, await listStacks());
+  const result = await applyStacksForUpdate(actor, stacks);
   recordAudit({
     actor,
     action: "updates.apply",
     resourceType: "instance",
-    metadata: { started: started.length, queued: queued.length, skipped: skipped.length },
+    metadata: {
+      started: result.started.length,
+      queued: result.queued.length,
+      skipped: result.skipped.length,
+    },
     request,
   });
-  return { started, queued, skipped };
+  return {
+    started: result.started.map((item) => ({
+      stackId: item.stackId,
+      stackName: item.stackName,
+      operationId: item.operationId ?? "",
+    })),
+    queued: result.queued.map((item) => ({
+      stackId: item.stackId,
+      stackName: item.stackName,
+      queueId: item.queueId ?? "",
+    })),
+    skipped: result.skipped.map((item) => ({
+      stackId: item.stackId,
+      stackName: item.stackName,
+      reason: item.reason ?? "",
+    })),
+  };
+}
+
+type GroupAction = "start" | "stop" | "restart" | "update";
+
+async function runHostGroupAction(
+  actor: Actor,
+  groupId: string,
+  action: GroupAction,
+  request?: Request,
+): Promise<GroupActionResult> {
+  const hostIds = hostIdsForGroup(groupId);
+  if (!hostIds) throw new ApiError(404, "group_not_found", "Host group not found.");
+  const hostIdSet = new Set(hostIds);
+  const access = getActorAccess(actor);
+  const visible = filterStacksForActor(actor, await listStacks(), access);
+  const candidates = visible.filter((stack) => hostIdSet.has(stack.hostId));
+  const targetStacks: StackSummary[] = [];
+  const skipped: GroupActionItem[] = [];
+  for (const stack of candidates) {
+    const row = getStackRow(stack.id);
+    if (!row) continue;
+    if (
+      isCetusWorkerStackName(row.name, row.projectName)
+      || isCetusLifecycleTarget({ hostId: row.hostId, projectName: row.projectName })
+    ) {
+      continue;
+    }
+    const host = getHostRow(row.hostId);
+    if (!host || host.status !== "online") {
+      skipped.push({
+        stackId: stack.id,
+        stackName: stack.displayName,
+        hostId: stack.hostId,
+        hostName: stack.hostName,
+        reason: host?.kind === "worker" ? "Worker is offline." : "Host is offline.",
+      });
+      continue;
+    }
+    targetStacks.push(stack);
+  }
+
+  if (action === "update") {
+    const result = await applyStacksForUpdate(actor, targetStacks);
+    return {
+      started: result.started,
+      queued: result.queued,
+      skipped: [...skipped, ...result.skipped],
+    };
+  }
+
+  const started: GroupActionItem[] = [];
+  for (const stack of targetStacks) {
+    const base = {
+      stackId: stack.id,
+      stackName: stack.displayName,
+      hostId: stack.hostId,
+      hostName: stack.hostName,
+    };
+    const running = db.select().from(schema.operation).where(and(
+      eq(schema.operation.stackId, stack.id),
+      eq(schema.operation.status, "running"),
+    )).get();
+    if (running) {
+      skipped.push({ ...base, reason: "Another operation is already running." });
+      continue;
+    }
+    try {
+      assertTarget(actor, stack.hostId, stack.id);
+      const spec = stackOperationArgs(action);
+      const operation = startComposeOperation({
+        type: action as OperationType,
+        stackId: stack.id,
+        args: spec.args,
+        argsAfter: spec.argsAfter,
+        actor,
+        deployed: spec.deployed,
+        request,
+      });
+      started.push({ ...base, operationId: operation.id });
+    } catch (error) {
+      skipped.push({
+        ...base,
+        reason: error instanceof Error ? error.message : "The action could not start.",
+      });
+    }
+  }
+  return { started, queued: [], skipped };
 }
 
 async function executeMcpTool(actor: Actor, name: string, args: Record<string, any>) {
@@ -912,7 +1117,10 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
   if (tool.mode === "write" && !actor.scopes.includes("mcp:write")) {
     throw new ApiError(403, "forbidden", "MCP key requires mcp:write for this tool.");
   }
-  requireScope(actor, tool.scope);
+  const requiredScope = name === "run_host_group_action"
+    ? (String(args.action) === "update" ? "updates:apply" : "stacks:deploy")
+    : tool.scope;
+  requireScope(actor, requiredScope);
 
   switch (name) {
     case "list_hosts":
@@ -992,12 +1200,12 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
         host,
         inventory: await getHostInventory(host.id),
       })));
-      const restrictions = keyRestrictions(actor);
+      const access = getActorAccess(actor);
       return inventories.flatMap(({ host, inventory }) => (inventory?.containers ?? [])
         .filter((container) => actorCanTarget(actor, {
           hostId: host.id,
           stackId: container.project ? stackIdForProject(host.id, container.project) : null,
-        }, restrictions))
+        }, access))
         .filter((container) => !query || `${container.names} ${container.image} ${container.state} ${container.status}`.toLowerCase().includes(query))
         .map((container) => ({ ...container, hostId: host.id, hostName: host.name })));
     }
@@ -1090,10 +1298,11 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
         const row = mcpStack(actor, args.stackId);
         operations = operations.filter((operation) => operation.stackId === row.id);
       }
+      const access = getActorAccess(actor);
       return operations.filter((operation) => actorCanTarget(
         actor,
         { hostId: operation.hostId, stackId: operation.stackId },
-        keyRestrictions(actor),
+        access,
       ));
     }
     case "create_stack": {
@@ -1220,6 +1429,88 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
     }
     case "apply_all_updates":
       return applyVisibleUpdates(actor);
+    case "list_host_groups":
+      return listHostGroups(getActorAccess(actor));
+    case "create_host_group": {
+      const group = createHostGroup({
+        name: args.name,
+        color: args.color as GroupColor | undefined,
+        position: args.position === undefined ? undefined : Number(args.position),
+      });
+      recordAudit({
+        actor,
+        action: "hostgroup.create",
+        resourceType: "host_group",
+        resourceId: group.id,
+        metadata: { name: group.name, color: group.color, position: group.position },
+      });
+      return group;
+    }
+    case "update_host_group": {
+      const group = updateHostGroup(String(args.groupId ?? ""), {
+        ...(args.name !== undefined ? { name: args.name } : {}),
+        ...(args.color !== undefined ? { color: args.color as GroupColor } : {}),
+        ...(args.position !== undefined ? { position: Number(args.position) } : {}),
+      });
+      recordAudit({
+        actor,
+        action: "hostgroup.update",
+        resourceType: "host_group",
+        resourceId: group.id,
+        metadata: { name: group.name, color: group.color, position: group.position },
+      });
+      return group;
+    }
+    case "delete_host_group": {
+      const groupId = String(args.groupId ?? "");
+      const result = deleteHostGroup(groupId);
+      recordAudit({
+        actor,
+        action: "hostgroup.delete",
+        resourceType: "host_group",
+        resourceId: groupId,
+        metadata: { impact: result.impact },
+      });
+      return result;
+    }
+    case "assign_host_group": {
+      const hostId = String(args.hostId ?? "");
+      const groupId = args.groupId === null || args.groupId === undefined || args.groupId === ""
+        ? null
+        : String(args.groupId);
+      const host = await setHostGroup(hostId, groupId);
+      recordAudit({
+        actor,
+        action: "host.group",
+        resourceType: "host",
+        resourceId: hostId,
+        hostId,
+        metadata: { hostId, groupId: host.groupId, groupName: host.groupName },
+      });
+      return host;
+    }
+    case "run_host_group_action": {
+      const groupId = String(args.groupId ?? "");
+      const action = String(args.action ?? "");
+      if (!["start", "stop", "restart", "update"].includes(action)) {
+        throw new ApiError(400, "invalid_action", "Unsupported group action.");
+      }
+      const result = await runHostGroupAction(actor, groupId, action as GroupAction);
+      recordAudit({
+        actor,
+        action: "hostgroup.action",
+        resourceType: "host_group",
+        resourceId: groupId === "ungrouped" ? null : groupId,
+        metadata: {
+          groupId,
+          action,
+          started: result.started.length,
+          queued: result.queued.length,
+          skipped: result.skipped.length,
+        },
+      });
+      return result;
+    }
     default:
       throw new ApiError(404, "mcp_tool_not_found", `Unknown tool: ${name}`);
   }
@@ -1311,7 +1602,7 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
         sendWorker(ws, { type: "error", message: "Invalid or already used enrollment token." });
         return;
       }
-      let parsed: { name?: string; expiresAt?: number } = {};
+      let parsed: { name?: string; expiresAt?: number; groupId?: string | null } = {};
       try { parsed = JSON.parse(tokenRow.value); } catch { parsed = {}; }
       if (!parsed.expiresAt || parsed.expiresAt < Date.now()) {
         db.delete(schema.setting).where(eq(schema.setting.key, settingKey)).run();
@@ -1323,6 +1614,9 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
       newSecret = crypto.randomBytes(32).toString("base64url");
       const slugBase = hostName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "worker";
       const slug = `${slugBase}-${crypto.randomBytes(2).toString("hex")}`;
+      const enrollmentGroupId = typeof parsed.groupId === "string" && parsed.groupId
+        ? getHostGroupRow(parsed.groupId)?.id ?? null
+        : null;
       const now = new Date();
       db.insert(schema.host).values({
         id: hostId,
@@ -1330,6 +1624,7 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
         slug,
         kind: "worker",
         status: "online",
+        groupId: enrollmentGroupId,
         dockerVersion: info.dockerVersion ?? null,
         os: info.os ?? null,
         arch: info.arch ?? null,
@@ -1663,7 +1958,14 @@ async function handleMcp(request: Request) {
       }
       return reply({
         tools: mcpTools
-          .filter((tool) => actor.scopes.includes(tool.scope) || actor.scopes.includes("*"))
+          .filter((tool) =>
+            actor.scopes.includes(tool.scope)
+            || actor.scopes.includes("*")
+            || (
+              tool.name === "run_host_group_action"
+              && (actor.scopes.includes("updates:apply") || actor.scopes.includes("stacks:deploy"))
+            ),
+          )
           .map((tool) => ({
             name: tool.name,
             description: tool.description,
@@ -1854,35 +2156,75 @@ export async function createApp() {
         publicUrl: config.publicUrl,
         stacksDir: config.stacksDir,
         defaultPalette: config.defaultPalette,
-        preferences: { palette: user ? getUserPalette(user.id) : null },
+        preferences: {
+          palette: user ? getUserPalette(user.id) : null,
+          ui: user ? getUserUiPreferences(user.id) : {
+            ...DEFAULT_USER_UI_PREFERENCES,
+            collapsedStackGroups: [...DEFAULT_USER_UI_PREFERENCES.collapsedStackGroups],
+            collapsedOverviewGroups: [...DEFAULT_USER_UI_PREFERENCES.collapsedOverviewGroups],
+            collapsedHostGroups: [...DEFAULT_USER_UI_PREFERENCES.collapsedHostGroups],
+          },
+        },
       };
     })
     .put("/api/preferences", async ({ request, body }) => {
       const user = await getSessionUser(request);
-      if (!user) throw new ApiError(401, "unauthorized", "Sign in to change your palette.");
-      const palette = body.palette === null ? null : body.palette;
-      if (palette !== null && !isPaletteId(palette)) {
-        throw new ApiError(422, "invalid_palette", "Unknown palette.");
+      if (!user) throw new ApiError(401, "unauthorized", "Sign in to change your preferences.");
+      const paletteProvided = body.palette !== undefined;
+      let nextPalette: PaletteId | null | undefined = undefined;
+      if (paletteProvided) {
+        const palette = body.palette === null ? null : body.palette;
+        if (palette !== null && !isPaletteId(palette)) {
+          throw new ApiError(422, "invalid_palette", "Unknown palette.");
+        }
+        nextPalette = palette;
       }
-      setUserPalette(user.id, palette);
+      const uiProvided = body.ui !== undefined;
+      let nextUi: UserUiPreferences | undefined = undefined;
+      if (uiProvided) {
+        if (!body.ui || typeof body.ui !== "object" || Array.isArray(body.ui)) {
+          throw new ApiError(422, "invalid_ui_preferences", "UI preferences must be an object.");
+        }
+        nextUi = setUserUiPreferences(user.id, body.ui as Partial<UserUiPreferences>);
+      }
+      if (paletteProvided && nextPalette !== undefined) {
+        setUserPalette(user.id, nextPalette);
+      }
       const actor = await getActor(request);
       if (actor) {
-        recordAudit({
-          actor,
-          action: "preferences.palette",
-          resourceType: "user",
-          resourceId: user.id,
-          metadata: { palette: palette ?? "default" },
-          request,
-        });
+        if (paletteProvided) {
+          recordAudit({
+            actor,
+            action: "preferences.palette",
+            resourceType: "user",
+            resourceId: user.id,
+            metadata: { palette: nextPalette ?? "default" },
+            request,
+          });
+        }
+        if (uiProvided) {
+          recordAudit({
+            actor,
+            action: "preferences.ui",
+            resourceType: "user",
+            resourceId: user.id,
+            metadata: { changed: Object.keys(body.ui as Record<string, unknown>) },
+            request,
+          });
+        }
       }
+      const palette = nextPalette === undefined ? getUserPalette(user.id) : nextPalette;
       return {
         preference: palette,
         palette: palette ?? config.defaultPalette,
         defaultPalette: config.defaultPalette,
+        ui: nextUi ?? getUserUiPreferences(user.id),
       };
     }, {
-      body: t.Object({ palette: t.Union([t.String(), t.Null()]) }),
+      body: t.Object({
+        palette: t.Optional(t.Union([t.String(), t.Null()])),
+        ui: t.Optional(t.Any()),
+      }),
     })
     .get("/api/dashboard", async ({ request }) => {
       const actor = await actorForScope(request, "stacks:read");
@@ -1950,6 +2292,7 @@ export async function createApp() {
           containers,
           updates: updates.length,
         },
+        hostGroups: listHostGroups(getActorAccess(actor)),
         hosts,
         recentStacks: stacks.slice(0, 6),
         activity,
@@ -1962,16 +2305,125 @@ export async function createApp() {
         actor,
       };
     })
+    .get("/api/host-groups", async ({ request }) => {
+      const actor = await actorForScope(request, "hosts:read");
+      return listHostGroups(getActorAccess(actor));
+    })
+    .post("/api/host-groups", async ({ request, body }) => {
+      const actor = await actorForScope(request, "hosts:write");
+      const group = createHostGroup({
+        name: body.name,
+        color: body.color === undefined ? undefined : body.color as GroupColor,
+        position: body.position,
+      });
+      recordAudit({
+        actor,
+        action: "hostgroup.create",
+        resourceType: "host_group",
+        resourceId: group.id,
+        metadata: { name: group.name, color: group.color, position: group.position },
+        request,
+      });
+      return group;
+    }, {
+      body: t.Object({
+        name: t.String({ minLength: 1, maxLength: 80 }),
+        color: t.Optional(t.String()),
+        position: t.Optional(t.Integer({ minimum: 0 })),
+      }),
+    })
+    .put("/api/host-groups/order", async ({ request, body }) => {
+      const actor = await actorForScope(request, "hosts:write");
+      const groups = reorderHostGroups(body.ids);
+      recordAudit({
+        actor,
+        action: "hostgroup.reorder",
+        resourceType: "host_group",
+        metadata: { ids: body.ids },
+        request,
+      });
+      return groups;
+    }, {
+      body: t.Object({ ids: t.Array(t.String()) }),
+    })
+    .get("/api/host-groups/:id/impact", async ({ request, params }) => {
+      await actorForScope(request, "hosts:write");
+      return hostGroupImpact(params.id);
+    })
+    .post("/api/host-groups/:id/actions", async ({ request, params, body }) => {
+      const action = String(body.action ?? "");
+      if (!["start", "stop", "restart", "update"].includes(action)) {
+        throw new ApiError(400, "invalid_action", "Unsupported group action.");
+      }
+      const groupAction = action as GroupAction;
+      const actor = await actorForScope(request, groupAction === "update" ? "updates:apply" : "stacks:deploy");
+      const result = await runHostGroupAction(actor, params.id, groupAction, request);
+      recordAudit({
+        actor,
+        action: "hostgroup.action",
+        resourceType: "host_group",
+        resourceId: params.id === "ungrouped" ? null : params.id,
+        metadata: {
+          groupId: params.id,
+          action: groupAction,
+          started: result.started.length,
+          queued: result.queued.length,
+          skipped: result.skipped.length,
+        },
+        request,
+      });
+      return result;
+    }, {
+      body: t.Object({ action: t.String() }),
+    })
+    .patch("/api/host-groups/:id", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "hosts:write");
+      const group = updateHostGroup(params.id, {
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.color !== undefined ? { color: body.color as GroupColor } : {}),
+        ...(body.position !== undefined ? { position: body.position } : {}),
+      });
+      recordAudit({
+        actor,
+        action: "hostgroup.update",
+        resourceType: "host_group",
+        resourceId: group.id,
+        metadata: { name: group.name, color: group.color, position: group.position },
+        request,
+      });
+      return group;
+    }, {
+      body: t.Object({
+        name: t.Optional(t.String({ minLength: 1, maxLength: 80 })),
+        color: t.Optional(t.String()),
+        position: t.Optional(t.Integer({ minimum: 0 })),
+      }),
+    })
+    .delete("/api/host-groups/:id", async ({ request, params }) => {
+      const actor = await actorForScope(request, "hosts:write");
+      const result = deleteHostGroup(params.id);
+      recordAudit({
+        actor,
+        action: "hostgroup.delete",
+        resourceType: "host_group",
+        resourceId: params.id,
+        metadata: { impact: result.impact },
+        request,
+      });
+      return result;
+    })
     .get("/api/hosts", async ({ request }) => {
       const actor = await actorForScope(request, "hosts:read");
       return filterHostsForActor(actor, await listHosts());
     })
     .post("/api/hosts/enroll", async ({ request, body }) => {
       const actor = await actorForScope(request, "hosts:enroll");
+      const rawGroupId = body.groupId === undefined || body.groupId === null ? null : String(body.groupId).trim();
+      const groupId = rawGroupId ? validateGroupIds([rawGroupId], "group_unknown")[0] ?? null : null;
       const token = crypto.randomBytes(18).toString("base64url");
       const expiresAt = Date.now() + 15 * 60 * 1000;
       const key = `worker-enroll:${hashEnrollToken(token)}`;
-      const value = JSON.stringify({ name: body.name, expiresAt });
+      const value = JSON.stringify({ name: body.name, expiresAt, groupId });
       const now = new Date();
       db.insert(schema.setting).values({ key, value, updatedAt: now }).onConflictDoUpdate({
         target: schema.setting.key,
@@ -1983,12 +2435,15 @@ export async function createApp() {
         actor,
         action: "host.enroll",
         resourceType: "host",
-        metadata: { name: body.name, expiresAt },
+        metadata: { name: body.name, expiresAt, groupId },
         request,
       });
       return { token, managerUrl, expiresAt: new Date(expiresAt).toISOString() };
     }, {
-      body: t.Object({ name: t.String({ minLength: 1, maxLength: 80 }) }),
+      body: t.Object({
+        name: t.String({ minLength: 1, maxLength: 80 }),
+        groupId: t.Optional(t.Union([t.String(), t.Null()])),
+      }),
     })
     .get("/api/hosts/:id", async ({ request, params }) => {
       const actor = await actorForScope(request, "hosts:read");
@@ -1996,6 +2451,24 @@ export async function createApp() {
       const host = await getHostSummary(params.id);
       if (!host) throw new ApiError(404, "host_not_found", "Host not found.");
       return host;
+    })
+    .patch("/api/hosts/:id", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "hosts:write");
+      assertTarget(actor, params.id, null);
+      const groupId = body.groupId === null ? null : String(body.groupId);
+      const host = await setHostGroup(params.id, groupId);
+      recordAudit({
+        actor,
+        action: "host.group",
+        resourceType: "host",
+        resourceId: params.id,
+        hostId: params.id,
+        metadata: { hostId: params.id, groupId: host.groupId, groupName: host.groupName },
+        request,
+      });
+      return host;
+    }, {
+      body: t.Object({ groupId: t.Union([t.String(), t.Null()]) }),
     })
     .post("/api/hosts/self-update", async ({ request }) => {
       const actor = await actorForScope(request, "updates:apply");
@@ -2110,12 +2583,7 @@ export async function createApp() {
         stacks = stacks.filter((stack) => `${stack.name} ${stack.displayName} ${stack.tags.join(" ")}`.toLowerCase().includes(q));
       }
       if (query.status) stacks = stacks.filter((stack) => stack.status === String(query.status));
-      if (actor.type === "key") {
-        const restrictions = keyRestrictions(actor);
-        if (restrictions.stackIds.length > 0) stacks = stacks.filter((stack) => restrictions.stackIds.includes(stack.id));
-        if (restrictions.hostIds.length > 0) stacks = stacks.filter((stack) => restrictions.hostIds.includes(stack.hostId));
-      }
-      return stacks;
+      return filterStacksForActor(actor, stacks);
     })
     .post("/api/stacks", async ({ request, body }) => {
       const actor = await actorForScope(request, "stacks:write");
@@ -2582,13 +3050,12 @@ export async function createApp() {
     .get("/api/operations", async ({ request, query }) => {
       const actor = await actorForScope(request, "stacks:read");
       const operations = listOperations(60, query.compact === "1");
-      if (actor.type !== "key") return operations;
-      const restrictions = keyRestrictions(actor);
-      return operations.filter((operation) => {
-        if (restrictions.stackIds.length > 0 && operation.stackId && !restrictions.stackIds.includes(operation.stackId)) return false;
-        if (restrictions.hostIds.length > 0 && operation.hostId && !restrictions.hostIds.includes(operation.hostId)) return false;
-        return true;
-      });
+      const access = getActorAccess(actor);
+      return operations.filter((operation) => actorCanTarget(
+        actor,
+        { hostId: operation.hostId, stackId: operation.stackId },
+        access,
+      ));
     })
     .get("/api/operations/:id", async ({ request, params }) => {
       const actor = await actorForScope(request, "stacks:read");
@@ -2774,10 +3241,18 @@ export async function createApp() {
         scopes: body.scopes,
         hostIds: body.hostIds,
         stackIds: body.stackIds,
+        groupIds: body.groupIds,
         createdBy: actor.name,
         expiresAt,
       });
-      recordAudit({ actor, action: "key.create", resourceType: "api_key", resourceId: created.summary.id, metadata: { name: body.name, scopes: body.scopes }, request });
+      recordAudit({
+        actor,
+        action: "key.create",
+        resourceType: "api_key",
+        resourceId: created.summary.id,
+        metadata: { name: body.name, scopes: body.scopes, groupIds: created.summary.groupIds },
+        request,
+      });
       return created;
     }, {
       body: t.Object({
@@ -2785,6 +3260,7 @@ export async function createApp() {
         scopes: t.Array(t.String()),
         hostIds: t.Optional(t.Array(t.String())),
         stackIds: t.Optional(t.Array(t.String())),
+        groupIds: t.Optional(t.Array(t.String())),
         expiresAt: t.Optional(t.String()),
       }),
     })
@@ -2825,7 +3301,45 @@ export async function createApp() {
     })
     .get("/api/users", async ({ request }) => {
       await actorForScope(request, "users:read");
-      return db.select().from(schema.user).all().map(userSummary);
+      return db.select().from(schema.user).all().map((row) => ({
+        ...userSummary(row),
+        grants: getUserGrantSummary(row.id),
+      }));
+    })
+    .put("/api/users/:id/grants", async ({ request, params, body }) => {
+      const actor = await actorForScope(request, "grants:write");
+      const target = db.select().from(schema.user).where(eq(schema.user.id, params.id)).get();
+      if (!target) throw new ApiError(404, "user_not_found", "User not found.");
+      const grants = setUserGrants(target.id, {
+        hostIds: body.hostIds,
+        stackIds: body.stackIds,
+        groupIds: body.groupIds,
+      });
+      recordAudit({
+        actor,
+        action: "user.grants",
+        resourceType: "user",
+        resourceId: target.id,
+        metadata: {
+          userId: target.id,
+          hostIds: grants.hostIds,
+          stackIds: grants.stackIds,
+          groupIds: grants.groupIds,
+          counts: {
+            hosts: grants.hostIds.length,
+            stacks: grants.stackIds.length,
+            groups: grants.groupIds.length,
+          },
+        },
+        request,
+      });
+      return { ...userSummary(target), grants };
+    }, {
+      body: t.Object({
+        hostIds: t.Optional(t.Array(t.String())),
+        stackIds: t.Optional(t.Array(t.String())),
+        groupIds: t.Optional(t.Array(t.String())),
+      }),
     })
     .post("/api/users", async ({ request, body }) => {
       const actor = await actorForScope(request, "users:write");
@@ -3063,7 +3577,8 @@ export async function createApp() {
         registry: body.registry,
         username: body.username,
         secret: body.secret,
-        hostIds: body.hostIds,
+        hostIds: body.hostIds ?? [],
+        groupIds: body.groupIds ?? [],
         enabled: body.enabled,
       });
       recordAudit({
@@ -3071,7 +3586,7 @@ export async function createApp() {
         action: "registry.create",
         resourceType: "registry",
         resourceId: credential.id,
-        metadata: { registry: credential.registry, hostIds: credential.hostIds },
+        metadata: { registry: credential.registry, hostIds: credential.hostIds, groupIds: credential.groupIds },
         request,
       });
       return credential;
@@ -3080,7 +3595,8 @@ export async function createApp() {
         registry: t.String({ maxLength: 300 }),
         username: t.String({ maxLength: 300 }),
         secret: t.Optional(t.String({ maxLength: 2000 })),
-        hostIds: t.Array(t.String({ maxLength: 100 })),
+        hostIds: t.Optional(t.Array(t.String({ maxLength: 100 }))),
+        groupIds: t.Optional(t.Array(t.String({ maxLength: 100 }))),
         enabled: t.Optional(t.Boolean()),
       }),
     })
@@ -3092,6 +3608,7 @@ export async function createApp() {
         username: body.username,
         secret: body.secret,
         hostIds: body.hostIds,
+        groupIds: body.groupIds,
         enabled: body.enabled,
       });
       recordAudit({
@@ -3099,7 +3616,7 @@ export async function createApp() {
         action: "registry.update",
         resourceType: "registry",
         resourceId: credential.id,
-        metadata: { registry: credential.registry, hostIds: credential.hostIds },
+        metadata: { registry: credential.registry, hostIds: credential.hostIds, groupIds: credential.groupIds },
         request,
       });
       return credential;
@@ -3109,6 +3626,7 @@ export async function createApp() {
         username: t.Optional(t.String({ maxLength: 300 })),
         secret: t.Optional(t.String({ maxLength: 2000 })),
         hostIds: t.Optional(t.Array(t.String({ maxLength: 100 }))),
+        groupIds: t.Optional(t.Array(t.String({ maxLength: 100 }))),
         enabled: t.Optional(t.Boolean()),
       }),
     })
@@ -3121,7 +3639,7 @@ export async function createApp() {
         action: "registry.delete",
         resourceType: "registry",
         resourceId: credential.id,
-        metadata: { registry: credential.registry, hostIds: credential.hostIds },
+        metadata: { registry: credential.registry, hostIds: credential.hostIds, groupIds: credential.groupIds },
         request,
       });
       return { ok: true };
@@ -3277,12 +3795,22 @@ export async function createApp() {
       const actor = await actorForScope(request, "logs:read");
       const hosts = filterHostsForActor(actor, await listHosts());
       const sources = await listLogSources(hosts);
-      if (actor.type !== "key") return sources;
-      const restrictions = keyRestrictions(actor);
-      return sources.filter((source) => {
-        if (restrictions.stackIds.length > 0 && (!source.stackId || !restrictions.stackIds.includes(source.stackId))) return false;
-        return true;
-      });
+      const access = getActorAccess(actor);
+      if (!access.restricted) return sources;
+      if (access.kind === "key") {
+        return sources.filter((source) => {
+          if (access.stackRestricted && (!source.stackId || !access.allowedStackIds.includes(source.stackId))) return false;
+          return true;
+        });
+      }
+      if (access.kind === "user") {
+        return sources.filter((source) => {
+          if (source.stackId && access.allowedStackIds.includes(source.stackId)) return true;
+          if (source.hostId && access.allowedHostIds.includes(source.hostId)) return true;
+          return false;
+        });
+      }
+      return sources;
     })
     .get("/api/containers/:id/logs", async ({ request, params, query }) => {
       const actor = await actorForScope(request, "logs:read");

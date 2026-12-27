@@ -1,25 +1,69 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Boxes, ChevronRight, Container, Cpu, HardDrive, Images, Layers, Plus, RefreshCw, Server } from "lucide-react";
-import type { HostSummary } from "@shared/types";
+import { ChevronRight, Container, Cpu, FolderKanban, HardDrive, Images, Layers, Plus, RefreshCw, Server } from "lucide-react";
+import type { HostGroupSummary, HostSummary } from "@shared/types";
 import { ApiError, can, scopeReason } from "../lib/api";
-import { useHosts, useMe, useUpdateAllWorkers, useUpdateWorker } from "../lib/queries";
+import {
+  useAssignHostGroup,
+  useHostGroups,
+  useHosts,
+  useMe,
+  useUiPreferences,
+  useUpdateAllWorkers,
+  useUpdateUiPreferences,
+  useUpdateWorker,
+} from "../lib/queries";
 import { Badge, Button, Dialog, EmptyState, PageHeader, Skeleton } from "../components/ui";
 import { StatusDot } from "../components/Status";
 import { useToast } from "../components/Toast";
+import { GroupColorDot, GroupSectionHeader, groupInfo, type GroupHeaderInfo } from "../components/HostGroups";
+import { HostGroupsDialog } from "../components/HostGroupsDialog";
 import { formatBytes, relativeTime } from "../lib/format";
 
 export function HostsPage() {
   const hosts = useHosts();
+  const hostGroups = useHostGroups();
   const me = useMe();
   const updateWorker = useUpdateWorker();
   const updateAllWorkers = useUpdateAllWorkers();
+  const assignHostGroup = useAssignHostGroup();
+  const uiPrefs = useUiPreferences();
+  const updateUiPrefs = useUpdateUiPreferences();
   const toast = useToast();
-  const list = hosts.data ?? [];
+  const list = useMemo(() => hosts.data ?? [], [hosts.data]);
   const online = list.filter((host) => host.status === "online").length;
   const canUpdate = can(me.data?.actor.scopes, "updates:apply");
+  const canAssign = can(me.data?.actor.scopes, "hosts:write");
   const [updateTarget, setUpdateTarget] = useState<HostSummary | null>(null);
   const [updateAllOpen, setUpdateAllOpen] = useState(false);
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<string[]>(uiPrefs.collapsedHostGroups);
+
+  useEffect(() => {
+    if (!updateUiPrefs.isPending) setCollapsedGroups(uiPrefs.collapsedHostGroups);
+  }, [uiPrefs.collapsedHostGroups, updateUiPrefs.isPending]);
+
+  const namedGroups = useMemo(
+    () => [...(hostGroups.data ?? [])].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name)),
+    [hostGroups.data],
+  );
+
+  const sections = useMemo(() => {
+    if (namedGroups.length === 0) return [] as Array<{ group: GroupHeaderInfo; hosts: HostSummary[] }>;
+    const known = new Set(namedGroups.map((group) => group.id));
+    const result = namedGroups
+      .map((group) => ({
+        group: groupInfo(group.id, group.name, group.color),
+        hosts: list.filter((host) => host.groupId === group.id),
+      }))
+      .filter((section) => section.hosts.length > 0);
+    const ungroupedHosts = list.filter((host) => !host.groupId || !known.has(host.groupId));
+    if (ungroupedHosts.length > 0) {
+      result.push({ group: groupInfo(null, null, null), hosts: ungroupedHosts });
+    }
+    return result;
+  }, [namedGroups, list]);
+
   const updateableWorkers = list.filter((host) =>
     host.kind === "worker"
     && host.workerUpdateAvailable
@@ -67,6 +111,52 @@ export function HostsPage() {
     }
   }
 
+  function toggleGroupCollapse(groupId: string) {
+    const current = collapsedGroups;
+    const next = current.includes(groupId)
+      ? current.filter((id) => id !== groupId)
+      : [...current, groupId];
+    setCollapsedGroups(next);
+    updateUiPrefs.mutate(
+      { collapsedHostGroups: next },
+      {
+        onError: (error) => {
+          setCollapsedGroups(current);
+          toast.error("Could not save group view", errorMessage(error, "The collapse state was not saved."));
+        },
+      },
+    );
+  }
+
+  async function assignHostToGroup(host: HostSummary, groupId: string) {
+    try {
+      await assignHostGroup.mutateAsync({ hostId: host.id, groupId: groupId || null });
+      const groupName = groupId
+        ? namedGroups.find((group) => group.id === groupId)?.name ?? "selected group"
+        : "Ungrouped";
+      toast.success("Host group updated", `${host.name} moved to ${groupName}.`);
+    } catch (error) {
+      toast.error("Host group change failed", errorMessage(error, "The host group could not be changed."));
+    }
+  }
+
+  function renderHostCard(host: HostSummary) {
+    return (
+      <HostCard
+        key={host.id}
+        host={host}
+        groups={namedGroups}
+        canUpdate={canUpdate}
+        canAssign={canAssign}
+        updating={updateWorker.isPending && updateWorker.variables === host.id}
+        updateBusy={updateWorker.isPending}
+        assignPending={assignHostGroup.isPending && assignHostGroup.variables?.hostId === host.id}
+        onUpdate={setUpdateTarget}
+        onAssignGroup={(target, groupId) => void assignHostToGroup(target, groupId)}
+      />
+    );
+  }
+
   return (
     <div>
       <PageHeader
@@ -74,6 +164,11 @@ export function HostsPage() {
         description={list.length ? `${list.length} hosts · ${online} online` : "Docker engines managed by this Cetus instance."}
         actions={
           <>
+            {canAssign ? (
+              <Button onClick={() => setGroupsOpen(true)}>
+                <FolderKanban size={14} /> Manage groups
+              </Button>
+            ) : null}
             <Button
               variant="primary"
               onClick={() => setUpdateAllOpen(true)}
@@ -123,97 +218,39 @@ export function HostsPage() {
             action={<Link to="/hosts/enroll" className="btn btn-primary">Add a worker</Link>}
           />
         </div>
-      ) : (
+      ) : namedGroups.length === 0 ? (
         <div className="hosts-grid">
-          {list.map((host) => {
-            const memoryPercent = host.memory && host.memoryUsed !== null
-              ? Math.min(100, (host.memoryUsed / host.memory) * 100)
-              : null;
-            const diskPercent = host.diskTotal && host.diskUsed !== null
-              ? Math.min(100, (host.diskUsed / host.diskTotal) * 100)
-              : null;
-            const updateReason = !host.workerUpdateSupported
-              ? "Update this worker manually once to enable panel updates."
-              : host.status !== "online"
-                ? "This worker is offline. Start it before updating."
-                : !canUpdate
-                  ? scopeReason("updates:apply")
-                  : undefined;
+          {list.map((host) => renderHostCard(host))}
+        </div>
+      ) : (
+        <div>
+          {sections.map((section) => {
+            const collapsed = collapsedGroups.includes(section.group.id);
+            const onlineCount = section.hosts.filter((host) => host.status === "online").length;
+            const stackCount = section.hosts.reduce((sum, host) => sum + host.stackCount, 0);
             return (
-              <div key={host.id} className="panel host-card">
-                <Link
-                  to="/hosts/$hostId"
-                  params={{ hostId: host.id }}
-                  className="host-card-overlay"
-                  aria-label={`Open ${host.name}`}
+              <section key={section.group.id} className="group-section" aria-label={`${section.group.name} hosts`}>
+                <GroupSectionHeader
+                  group={section.group}
+                  summary={`${onlineCount}/${section.hosts.length} online`}
+                  collapsed={collapsed}
+                  onToggleCollapse={() => toggleGroupCollapse(section.group.id)}
+                  showActions
+                  hostCount={section.hosts.length}
+                  stackCount={stackCount}
                 />
-                <div className="host-card-head">
-                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                    <span className="host-icon"><Server size={16} /></span>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="host-card-name">{host.name}</div>
-                      <div className="host-card-meta">
-                        {host.kind === "local" ? "Local manager" : "Worker host"} · {host.dockerVersion ?? "Docker not reported"} · Cetus {host.cetusVersion ?? "version not reported"}
-                      </div>
-                    </div>
+                {collapsed ? null : (
+                  <div className="hosts-grid">
+                    {section.hosts.map((host) => renderHostCard(host))}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                    {host.kind === "worker" && !host.cetusVersion ? <Badge tone="warn">Manual update</Badge> : null}
-                    {host.workerUpdateAvailable ? <Badge tone="warn">Update available</Badge> : null}
-                    <Badge tone={host.status === "online" ? "success" : "danger"}>
-                      <StatusDot status={host.status} /> {host.status}
-                    </Badge>
-                  </div>
-                </div>
-
-                <div className="host-card-os">{host.os ?? "Operating system not reported"} / {host.arch ?? "arch n/a"} · {host.cpus ?? "n/a"} CPUs</div>
-
-                <div className="host-card-stats">
-                  <span><Layers size={12} /> <strong>{host.stackCount}</strong> {host.stackCount === 1 ? "stack" : "stacks"}</span>
-                  <span><Container size={12} /> <strong>{host.containerCount}</strong> {host.containerCount === 1 ? "container" : "containers"}</span>
-                  <span><Images size={12} /> <strong>{host.imageCount}</strong> {host.imageCount === 1 ? "image" : "images"}</span>
-                </div>
-
-                <div className="host-card-meters">
-                  <div>
-                    <span><Cpu size={11} /> CPU <em>{host.cpuUsage === null ? "n/a" : `${Math.round(host.cpuUsage)}%`}</em></span>
-                    <div className="progress" data-tone={host.cpuUsage && host.cpuUsage > 80 ? "danger" : "success"}>
-                      <span style={{ width: `${Math.min(100, host.cpuUsage ?? 0)}%` }} />
-                    </div>
-                  </div>
-                  <div>
-                    <span><HardDrive size={11} /> Disk <em>{diskPercent === null ? "n/a" : `${Math.round(diskPercent)}%`}</em></span>
-                    <div className="progress" data-tone={diskPercent && diskPercent > 85 ? "danger" : "success"}>
-                      <span style={{ width: `${diskPercent ?? 0}%` }} />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="host-card-foot">
-                  <span className="muted">{host.memory && host.memoryUsed !== null ? `${formatBytes(host.memoryUsed)} of ${formatBytes(host.memory)} memory` : "Memory not reported"}</span>
-                  <span className="muted">seen {relativeTime(host.lastSeenAt)}</span>
-                  {host.workerUpdateAvailable ? (
-                    <span className="host-card-action" style={{ marginLeft: "auto" }}>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        onClick={() => setUpdateTarget(host)}
-                        loading={updateWorker.isPending && updateWorker.variables === host.id}
-                        disabled={!host.workerUpdateSupported || host.status !== "online" || !canUpdate || updateWorker.isPending}
-                        title={updateReason}
-                      >
-                        Update worker
-                      </Button>
-                    </span>
-                  ) : (
-                    <ChevronRight size={14} style={{ marginLeft: "auto" }} />
-                  )}
-                </div>
-              </div>
+                )}
+              </section>
             );
           })}
         </div>
       )}
+
+      <HostGroupsDialog open={groupsOpen} onClose={() => setGroupsOpen(false)} />
 
       <Dialog
         open={updateTarget !== null}
@@ -276,6 +313,148 @@ export function HostsPage() {
           </p>
         ) : null}
       </Dialog>
+    </div>
+  );
+}
+
+function HostCard({
+  host,
+  groups,
+  canUpdate,
+  canAssign,
+  updating,
+  updateBusy,
+  assignPending,
+  onUpdate,
+  onAssignGroup,
+}: {
+  host: HostSummary;
+  groups: HostGroupSummary[];
+  canUpdate: boolean;
+  canAssign: boolean;
+  updating: boolean;
+  updateBusy: boolean;
+  assignPending: boolean;
+  onUpdate: (host: HostSummary) => void;
+  onAssignGroup: (host: HostSummary, groupId: string) => void;
+}) {
+  const memoryPercent = host.memory && host.memoryUsed !== null
+    ? Math.min(100, (host.memoryUsed / host.memory) * 100)
+    : null;
+  const diskPercent = host.diskTotal && host.diskUsed !== null
+    ? Math.min(100, (host.diskUsed / host.diskTotal) * 100)
+    : null;
+  const updateReason = !host.workerUpdateSupported
+    ? "Update this worker manually once to enable panel updates."
+    : host.status !== "online"
+      ? "This worker is offline. Start it before updating."
+      : !canUpdate
+        ? scopeReason("updates:apply")
+        : undefined;
+  const missingGroupOption = host.groupId && !groups.some((group) => group.id === host.groupId)
+    ? { id: host.groupId, name: host.groupName ?? "Current group" }
+    : null;
+
+  return (
+    <div className="panel host-card">
+      <Link
+        to="/hosts/$hostId"
+        params={{ hostId: host.id }}
+        className="host-card-overlay"
+        aria-label={`Open ${host.name}`}
+      />
+      <div className="host-card-head">
+        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+          <span className="host-icon"><Server size={16} /></span>
+          <div style={{ minWidth: 0 }}>
+            <div className="host-card-name">{host.name}</div>
+            <div className="host-card-meta" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="chip" style={{ height: 20, padding: "0 6px", fontSize: 10 }} title={`Group: ${host.groupName ?? "Ungrouped"}`}>
+                <GroupColorDot color={host.groupColor} size={7} />
+                {host.groupName ?? "Ungrouped"}
+              </span>
+              <span>
+                {host.kind === "local" ? "Local manager" : "Worker host"} · {host.dockerVersion ?? "Docker not reported"} · Cetus {host.cetusVersion ?? "version not reported"}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          {host.kind === "worker" && !host.cetusVersion ? <Badge tone="warn">Manual update</Badge> : null}
+          {host.workerUpdateAvailable ? <Badge tone="warn">Update available</Badge> : null}
+          <Badge tone={host.status === "online" ? "success" : "danger"}>
+            <StatusDot status={host.status} /> {host.status}
+          </Badge>
+        </div>
+      </div>
+
+      <div className="host-card-os">{host.os ?? "Operating system not reported"} / {host.arch ?? "arch n/a"} · {host.cpus ?? "n/a"} CPUs</div>
+
+      <div className="host-card-stats">
+        <span><Layers size={12} /> <strong>{host.stackCount}</strong> {host.stackCount === 1 ? "stack" : "stacks"}</span>
+        <span><Container size={12} /> <strong>{host.containerCount}</strong> {host.containerCount === 1 ? "container" : "containers"}</span>
+        <span><Images size={12} /> <strong>{host.imageCount}</strong> {host.imageCount === 1 ? "image" : "images"}</span>
+      </div>
+
+      <div className="host-card-meters">
+        <div>
+          <span><Cpu size={11} /> CPU <em>{host.cpuUsage === null ? "n/a" : `${Math.round(host.cpuUsage)}%`}</em></span>
+          <div className="progress" data-tone={host.cpuUsage && host.cpuUsage > 80 ? "danger" : "success"}>
+            <span style={{ width: `${Math.min(100, host.cpuUsage ?? 0)}%` }} />
+          </div>
+        </div>
+        <div>
+          <span><HardDrive size={11} /> Disk <em>{diskPercent === null ? "n/a" : `${Math.round(diskPercent)}%`}</em></span>
+          <div className="progress" data-tone={diskPercent && diskPercent > 85 ? "danger" : "success"}>
+            <span style={{ width: `${diskPercent ?? 0}%` }} />
+          </div>
+        </div>
+      </div>
+
+      <div className="host-card-foot">
+        <span className="muted">{host.memory && host.memoryUsed !== null ? `${formatBytes(host.memoryUsed)} of ${formatBytes(host.memory)} memory` : "Memory not reported"}</span>
+        <span className="muted">seen {relativeTime(host.lastSeenAt)}</span>
+        {canAssign ? (
+          <span
+            className="host-card-action"
+            onClick={(event) => event.stopPropagation()}
+            style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <select
+              className="select"
+              aria-label={`Group for ${host.name}`}
+              value={host.groupId ?? ""}
+              onChange={(event) => onAssignGroup(host, event.target.value)}
+              disabled={assignPending}
+              style={{ width: "auto", minHeight: 28, height: 28, padding: "2px 8px", fontSize: 11, maxWidth: 170 }}
+            >
+              <option value="">Ungrouped</option>
+              {groups.map((group) => (
+                <option key={group.id} value={group.id}>{group.name}</option>
+              ))}
+              {missingGroupOption ? (
+                <option value={missingGroupOption.id}>{missingGroupOption.name}</option>
+              ) : null}
+            </select>
+          </span>
+        ) : null}
+        {host.workerUpdateAvailable ? (
+          <span className="host-card-action" style={canAssign ? undefined : { marginLeft: "auto" }}>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => onUpdate(host)}
+              loading={updating}
+              disabled={!host.workerUpdateSupported || host.status !== "online" || !canUpdate || updateBusy}
+              title={updateReason}
+            >
+              Update worker
+            </Button>
+          </span>
+        ) : (
+          <ChevronRight size={14} style={canAssign ? undefined : { marginLeft: "auto" }} />
+        )}
+      </div>
     </div>
   );
 }

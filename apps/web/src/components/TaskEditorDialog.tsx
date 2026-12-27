@@ -34,7 +34,14 @@ import {
   normalizeTaskUpdateOptions,
 } from "@shared/tasks";
 import { api, ApiError } from "../lib/api";
-import { queryKeys, useCreateTask, useStacks, useTask, useUpdateTask } from "../lib/queries";
+import {
+  queryKeys,
+  useCreateTask,
+  useHostGroups,
+  useStacks,
+  useTask,
+  useUpdateTask,
+} from "../lib/queries";
 import {
   SCHEDULE_PRESETS,
   TASK_TIMEZONES,
@@ -52,6 +59,7 @@ import {
 } from "../lib/taskSchedule";
 import { cn } from "../lib/format";
 import { useToast } from "./Toast";
+import { GroupColorDot } from "./HostGroups";
 import { Button, Dialog, EmptyState, Input, Switch } from "./ui";
 
 export interface TaskEditorSeed {
@@ -76,6 +84,8 @@ interface EditorState {
   targetMode: TaskTargetMode;
   selectedStackIds: string[];
   excludeStackIds: string[];
+  selectedGroupIds: string[];
+  includeUngrouped: boolean;
   overrides: Record<string, ServiceOverride>;
   schedule: ScheduleDraft;
   timezone: string;
@@ -146,6 +156,8 @@ function stateFromSeed(seed: TaskEditorSeed | undefined): EditorState {
     targetMode: selected.length > 0 ? "selected" : seed?.targetMode ?? "all",
     selectedStackIds: selected,
     excludeStackIds: [],
+    selectedGroupIds: [],
+    includeUngrouped: false,
     overrides: {},
     schedule: seed?.schedule ?? emptyScheduleDraft(),
     timezone: browserTimezone(),
@@ -179,6 +191,8 @@ function stateFromTask(task: TaskDetail, duplicate: boolean, reschedule = false)
     targetMode: task.targetMode,
     selectedStackIds: task.targets.map((target) => target.stackId).filter(Boolean),
     excludeStackIds: task.excludeStackIds ?? [],
+    selectedGroupIds: task.groupIds ?? [],
+    includeUngrouped: task.includeUngrouped ?? false,
     overrides,
     schedule: scheduleDraftFrom(task.schedule),
     timezone: task.schedule.timezone || browserTimezone(),
@@ -222,7 +236,9 @@ function buildTaskInput(state: EditorState, schedule: TaskSchedule, expectedUpda
     enabled: state.enabled,
     targetMode: state.targetMode,
     targets,
-    excludeStackIds: state.targetMode === "all" ? state.excludeStackIds : [],
+    excludeStackIds: state.targetMode === "selected" ? [] : state.excludeStackIds,
+    groupIds: state.targetMode === "group" ? state.selectedGroupIds : [],
+    includeUngrouped: state.targetMode === "group" ? state.includeUngrouped : false,
     schedule,
     ...(state.action === "down" ? { acknowledged: state.downAck } : {}),
     ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
@@ -395,6 +411,7 @@ function TaskEditorForm({
 }) {
   const toast = useToast();
   const stacksQuery = useStacks();
+  const groupsQuery = useHostGroups();
   const createTask = useCreateTask();
   const updateTask = useUpdateTask();
   const [state, setState] = useState<EditorState>(() => task ? stateFromTask(task, duplicate, reschedule) : stateFromSeed(seed));
@@ -421,6 +438,7 @@ function TaskEditorForm({
   const baselineRef = useRef<string | null>(null);
   const onDirtyChangeRef = useRef(onDirtyChange);
   const stacks = stacksQuery.data ?? [];
+  const hostGroups = groupsQuery.data ?? [];
   const completedOnce = Boolean(task?.completedAt && task.schedule.kind === "once");
   const browserZone = browserTimezone();
 
@@ -487,6 +505,8 @@ function TaskEditorForm({
     targetMode: state.targetMode,
     selectedStackIds: state.selectedStackIds,
     excludeStackIds: state.excludeStackIds,
+    selectedGroupIds: state.selectedGroupIds,
+    includeUngrouped: state.includeUngrouped,
     overrides: state.overrides,
     schedule,
     updateOptions: state.action === "update"
@@ -498,6 +518,8 @@ function TaskEditorForm({
     state.targetMode,
     state.selectedStackIds,
     state.excludeStackIds,
+    state.selectedGroupIds,
+    state.includeUngrouped,
     state.overrides,
     state.updateOptions,
     state.fleetExcludedServices,
@@ -542,34 +564,61 @@ function TaskEditorForm({
     return () => window.clearTimeout(timer);
   }, [previewInput, previewSignature, open]);
 
+  const groupScopedStacks = useMemo(() => {
+    if (state.targetMode !== "group") return stacks;
+    return stacks.filter((stack) => {
+      if (!stack.groupId) return state.includeUngrouped;
+      return state.selectedGroupIds.includes(stack.groupId);
+    });
+  }, [stacks, state.targetMode, state.selectedGroupIds, state.includeUngrouped]);
   const filteredStacks = useMemo(() => {
     const term = targetSearch.trim().toLowerCase();
-    if (!term) return stacks;
-    return stacks.filter((stack) =>
+    if (!term) return groupScopedStacks;
+    return groupScopedStacks.filter((stack) =>
       `${stack.displayName} ${stack.name} ${stack.hostName} ${stack.tags.join(" ")}`.toLowerCase().includes(term),
     );
-  }, [stacks, targetSearch]);
+  }, [groupScopedStacks, targetSearch]);
   const stackGroups = useMemo(() => groupStacks(filteredStacks), [filteredStacks]);
   const previewFresh = Boolean(preview) && previewKey === previewSignature;
   const previewTargets = useMemo(() => new Map((preview?.targets ?? []).map((target) => [target.stackId, target])), [preview]);
   const unavailableTargets = previewFresh ? (preview?.targets ?? []).filter((target) => !target.available) : [];
-  const selectedCount = state.targetMode === "all"
-    ? (previewFresh ? preview!.targets.length : Math.max(0, stacks.length - state.excludeStackIds.length))
-    : state.selectedStackIds.length;
+  const groupIncludedFallback = groupScopedStacks.filter((stack) => !state.excludeStackIds.includes(stack.id)).length;
+  const allIncludedFallback = Math.max(0, stacks.length - state.excludeStackIds.length);
+  const selectedCount = state.targetMode === "selected"
+    ? state.selectedStackIds.length
+    : previewFresh
+      ? preview!.targets.length
+      : state.targetMode === "group"
+        ? groupIncludedFallback
+        : allIncludedFallback;
   const resolvedTargetCount = previewFresh
     ? preview!.targets.length
-    : Math.max(0, stacks.length - state.excludeStackIds.length);
+    : state.targetMode === "group"
+      ? groupIncludedFallback
+      : allIncludedFallback;
+  const selectedGroupCountLabel = `${state.selectedGroupIds.length} ${state.selectedGroupIds.length === 1 ? "group" : "groups"}${state.includeUngrouped ? " + Ungrouped" : ""}`;
+  const groupCardSmall = previewFresh && (state.selectedGroupIds.length > 0 || state.includeUngrouped)
+    ? `${preview!.targets.length} included`
+    : selectedGroupCountLabel;
   const warnings = previewFresh ? preview?.warnings ?? [] : [];
   const nextRuns = !scheduleError && previewFresh ? preview?.nextRuns ?? [] : [];
   const graceError = state.action === "update" && (state.updateOptions.healthGraceSeconds < 10 || state.updateOptions.healthGraceSeconds > 600)
     ? "Health grace must be between 10 and 600 seconds."
     : null;
   const nameError = state.name.trim() ? null : "Give the task a name.";
+  const groupSelectionMissing = state.targetMode === "group" && state.selectedGroupIds.length === 0 && !state.includeUngrouped;
   const targetError = state.targetMode === "selected" && state.selectedStackIds.length === 0
     ? "Choose at least one stack."
-    : state.targetMode === "all" && stacksQuery.isSuccess && resolvedTargetCount === 0
-      ? "This task needs at least one resolved stack."
-      : null;
+    : groupSelectionMissing
+      ? "Choose at least one host group or Ungrouped."
+      : (state.targetMode === "all" || state.targetMode === "group")
+        && resolvedTargetCount === 0
+        && (
+          previewFresh
+          || (stacksQuery.isSuccess && (state.targetMode === "all" || groupsQuery.isSuccess))
+        )
+        ? "This task needs at least one resolved stack."
+        : null;
   const downError = state.action === "down" && !state.downAck
     ? "Acknowledge this action before saving."
     : null;
@@ -595,6 +644,11 @@ function TaskEditorForm({
     ? `${unavailableTargets.length} target${unavailableTargets.length === 1 ? " is" : "s are"} offline and will be skipped if still offline at run time.`
     : null;
   const visibleTargets = preview ? (showAllTargets ? preview.targets : preview.targets.slice(0, 8)) : [];
+  const previewTargetSummary = state.targetMode === "all"
+    ? "All stacks"
+    : state.targetMode === "group"
+      ? `Host groups${state.selectedGroupIds.length > 0 || state.includeUngrouped ? ` (${state.selectedGroupIds.length}${state.includeUngrouped ? " + Ungrouped" : ""})` : ""}`
+      : "Selected stacks";
 
   function patch<K extends keyof EditorState>(key: K, value: EditorState[K]) {
     setState((current) => ({ ...current, [key]: value }));
@@ -627,7 +681,7 @@ function TaskEditorForm({
 
   function toggleStack(stackId: string) {
     setState((current) => {
-      if (current.targetMode === "all") {
+      if (current.targetMode !== "selected") {
         const excluded = current.excludeStackIds.includes(stackId)
           ? current.excludeStackIds.filter((id) => id !== stackId)
           : [...current.excludeStackIds, stackId];
@@ -647,6 +701,15 @@ function TaskEditorForm({
         overrides,
         downAck: grows ? false : current.downAck,
       };
+    });
+  }
+
+  function toggleGroup(groupId: string) {
+    setState((current) => {
+      const selected = current.selectedGroupIds.includes(groupId)
+        ? current.selectedGroupIds.filter((id) => id !== groupId)
+        : [...current.selectedGroupIds, groupId];
+      return { ...current, selectedGroupIds: selected };
     });
   }
 
@@ -819,7 +882,7 @@ function TaskEditorForm({
             </div>
 
             <span id="task-target-mode-help" className="sr-only">
-              All stacks includes every stack, including stacks added later. Selected stacks uses only the stacks you choose.
+              All stacks includes every stack, including stacks added later. Host groups resolves targets live from the selected host groups, including hosts and stacks added later. Selected stacks uses only the stacks you choose.
             </span>
             <div
               className="task-target-modes"
@@ -829,8 +892,8 @@ function TaskEditorForm({
               aria-describedby={`task-target-mode-help${showTargetError ? " task-target-error" : ""}`}
               onKeyDown={(event) => handleRadioGroupKeyDown(
                 event,
-                ["all", "selected"] as TaskTargetMode[],
-                state.action === "down" ? ["all"] : [],
+                ["all", "group", "selected"] as TaskTargetMode[],
+                state.action === "down" ? ["all", "group"] : [],
                 (mode) => patch("targetMode", mode),
               )}
             >
@@ -849,7 +912,24 @@ function TaskEditorForm({
               >
                 <strong>All stacks</strong>
                 <span>Every visible stack, including stacks added later.</span>
-                <small>{state.action === "down" ? "Requires selected stacks." : `${Math.max(0, stacks.length - state.excludeStackIds.length)} included`}</small>
+                <small>{state.action === "down" ? "Requires selected stacks." : `${allIncludedFallback} included`}</small>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={state.targetMode === "group"}
+                tabIndex={state.targetMode === "group" ? 0 : -1}
+                className="task-target-mode"
+                data-active={state.targetMode === "group"}
+                data-radio-value="group"
+                data-task-invalid={targetError && state.targetMode === "group" ? "true" : undefined}
+                disabled={state.action === "down"}
+                title={state.action === "down" ? "This action requires explicit stack selection." : undefined}
+                onClick={() => patch("targetMode", "group")}
+              >
+                <strong>Host groups</strong>
+                <span>Live targets by host group. New hosts and stacks join automatically.</span>
+                <small>{state.action === "down" ? "Requires selected stacks." : groupCardSmall}</small>
               </button>
               <button
                 type="button"
@@ -875,6 +955,67 @@ function TaskEditorForm({
               </div>
             ) : null}
 
+            {state.targetMode === "group" ? (
+              groupsQuery.isLoading && hostGroups.length === 0 ? (
+                <div className="task-picker-empty">Loading host groups.</div>
+              ) : groupsQuery.isError && hostGroups.length === 0 ? (
+                <div className="task-picker-empty">
+                  Host groups could not be loaded.{" "}
+                  {groupsQuery.error instanceof Error ? groupsQuery.error.message : ""}
+                </div>
+              ) : (
+                <div className="task-picker" role="group" aria-label="Host group targets">
+                  <div className="task-picker-note">
+                    <Layers size={13} /> Groups resolve at run time. Hosts and stacks added to these groups join automatically. Uncheck a stack below to exclude it.
+                  </div>
+                  {hostGroups.length === 0 ? (
+                    <div style={{ padding: "10px", color: "var(--muted)", fontSize: 11.5 }}>
+                      No named host groups defined. You can still target Ungrouped hosts.
+                    </div>
+                  ) : hostGroups.map((group) => (
+                    <div className="task-stack-group" key={group.id}>
+                      <div className="task-stack-row">
+                        <label className="task-check">
+                          <input
+                            type="checkbox"
+                            checked={state.selectedGroupIds.includes(group.id)}
+                            onChange={() => toggleGroup(group.id)}
+                            aria-label={`Target group ${group.name}`}
+                          />
+                          <span>
+                            <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <GroupColorDot color={group.color} size={9} /> {group.name}
+                            </strong>
+                            <small>
+                              {group.hostCount} {group.hostCount === 1 ? "host" : "hosts"} · {group.stackCount} {group.stackCount === 1 ? "stack" : "stacks"}
+                            </small>
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+                  <div className="task-stack-group">
+                    <div className="task-stack-row">
+                      <label className="task-check">
+                        <input
+                          type="checkbox"
+                          checked={state.includeUngrouped}
+                          onChange={(event) => patch("includeUngrouped", event.target.checked)}
+                          aria-label="Include Ungrouped hosts"
+                        />
+                        <span>
+                          <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <GroupColorDot color={null} size={9} /> Ungrouped
+                          </strong>
+                          <small>Hosts not assigned to a group</small>
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )
+            ) : null}
+
             <search className="task-target-search" aria-label="Stack search">
               <Search size={14} />
               <Input
@@ -884,7 +1025,7 @@ function TaskEditorForm({
                 onKeyDown={(event) => {
                   if (event.key === "Enter") event.preventDefault();
                 }}
-                placeholder={state.targetMode === "all" ? "Search stacks to exclude" : "Search stacks to include"}
+                placeholder={state.targetMode === "selected" ? "Search stacks to include" : "Search stacks to exclude"}
                 aria-label="Search stacks"
               />
             </search>
@@ -895,14 +1036,20 @@ function TaskEditorForm({
               </div>
             ) : null}
 
-            {stacksQuery.isLoading && stacks.length === 0 ? (
+            {groupSelectionMissing ? (
+              <div className="task-picker-empty">Choose a host group above, then optionally exclude individual stacks.</div>
+            ) : stacksQuery.isLoading && stacks.length === 0 ? (
               <div className="task-picker-empty">Loading stacks.</div>
             ) : stacksQuery.isError && stacks.length === 0 ? (
               <div className="task-picker-empty">
                 Stacks could not be loaded. {stacksQuery.error instanceof Error ? stacksQuery.error.message : ""}
               </div>
             ) : stackGroups.length === 0 ? (
-              <div className="task-picker-empty">No stacks match this search.</div>
+              <div className="task-picker-empty">
+                {state.targetMode === "group" && !targetSearch.trim()
+                  ? "No stacks in the selected host groups."
+                  : "No stacks match this search."}
+              </div>
             ) : (
               <div className="task-picker">
                 {state.targetMode === "all" ? (
@@ -917,9 +1064,9 @@ function TaskEditorForm({
                       <small>{group.hostKind === "worker" ? "Worker" : "Manager"}</small>
                     </div>
                     {group.stacks.map((stack) => {
-                      const included = state.targetMode === "all"
-                        ? !state.excludeStackIds.includes(stack.id)
-                        : state.selectedStackIds.includes(stack.id);
+                      const included = state.targetMode === "selected"
+                        ? state.selectedStackIds.includes(stack.id)
+                        : !state.excludeStackIds.includes(stack.id);
                       const previewTarget = previewTargets.get(stack.id);
                       return (
                         <div className="task-stack-block" key={stack.id}>
@@ -1242,16 +1389,16 @@ function TaskEditorForm({
                       </span>
                     ) : null}
                   </div>
-                  {state.targetMode === "all" ? (
+                  {state.targetMode !== "selected" ? (
                     <div className="field">
-                      <label className="label" htmlFor="task-excluded-services">Excluded services on all stacks</label>
+                      <label className="label" htmlFor="task-excluded-services">Excluded services on fleet-wide targets</label>
                       <Input
                         id="task-excluded-services"
                         value={state.fleetExcludedServices}
                         onChange={(event) => patch("fleetExcludedServices", event.target.value)}
                         placeholder="gluetun, watchtower"
                       />
-                      <span className="help">Comma separated service names. Applies when this task targets all stacks.</span>
+                      <span className="help">Comma separated service names. Applies to all and host-group targets.</span>
                     </div>
                   ) : null}
                 </div>
@@ -1379,7 +1526,7 @@ function TaskEditorForm({
 
           <div className="task-preview-summary">
             <div><span>Action</span><strong>{TASK_ACTION_LABELS[state.action]}</strong></div>
-            <div><span>Targets</span><strong>{state.targetMode === "all" ? "All stacks" : "Selected stacks"}</strong></div>
+            <div><span>Targets</span><strong>{previewTargetSummary}</strong></div>
             <div><span>Schedule</span><strong>{schedule ? scheduleText(schedule) : "Invalid"}</strong></div>
           </div>
         </aside>

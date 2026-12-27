@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { eq } from "drizzle-orm";
+import { DEFAULT_GROUP_COLOR, isGroupColor, type GroupColor } from "@shared/hostGroups.ts";
 import type { RegistryCredentialInput, RegistryCredentialSummary } from "@shared/types.ts";
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
@@ -49,11 +50,18 @@ export function normalizeRegistry(input: string): NormalizedRegistry {
   }
 }
 
-function parseHostIds(value: string): string[] {
+function parseIdList(value: string | null | undefined): string[] {
+  if (!value) return [];
   try {
     const parsed = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0))];
+    const unique: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== "string") continue;
+      const id = entry.trim();
+      if (id && !unique.includes(id)) unique.push(id);
+    }
+    return unique;
   } catch {
     return [];
   }
@@ -63,11 +71,23 @@ function hostRows() {
   return db.select().from(schema.host).all();
 }
 
-function validateHostIds(input: string[]): string[] {
-  if (!Array.isArray(input) || input.length === 0) {
-    throw new ApiError(422, "registry_hosts_required", "Select at least one host for this registry credential.");
+function groupRows() {
+  return db.select().from(schema.hostGroup).all();
+}
+
+function validateHostIds(input: unknown): string[] {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) {
+    throw new ApiError(422, "registry_hosts_invalid", "Hosts must be a list.");
   }
-  const unique = [...new Set(input.map(String).map((id) => id.trim()).filter(Boolean))];
+  const unique: string[] = [];
+  for (const entry of input) {
+    if (typeof entry !== "string") {
+      throw new ApiError(422, "registry_hosts_invalid", "Host ids must be strings.");
+    }
+    const id = entry.trim();
+    if (id && !unique.includes(id)) unique.push(id);
+  }
   const known = new Set(hostRows().map((host) => host.id));
   const missing = unique.filter((id) => !known.has(id));
   if (missing.length > 0) {
@@ -76,12 +96,43 @@ function validateHostIds(input: string[]): string[] {
   return unique;
 }
 
+function validateGroupIds(input: unknown): string[] {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) {
+    throw new ApiError(422, "group_unknown", "Groups must be a list.");
+  }
+  const unique: string[] = [];
+  for (const entry of input) {
+    if (typeof entry !== "string") {
+      throw new ApiError(422, "group_unknown", "Group ids must be strings.");
+    }
+    const id = entry.trim();
+    if (id && !unique.includes(id)) unique.push(id);
+  }
+  const known = new Set(groupRows().map((group) => group.id));
+  const missing = unique.filter((id) => !known.has(id));
+  if (missing.length > 0) {
+    throw new ApiError(422, "group_unknown", "One or more selected host groups no longer exist.");
+  }
+  return unique;
+}
+
+function effectiveHostIds(hostIds: string[], groupIds: string[], hosts = hostRows()): string[] {
+  const groupSet = new Set(groupIds);
+  const ids = new Set(hostIds);
+  for (const host of hosts) {
+    if (host.groupId && groupSet.has(host.groupId)) ids.add(host.id);
+  }
+  return [...ids];
+}
+
 function validateHostOverlap(registryKey: string, hostIds: string[], excludeId?: string) {
   const hosts = new Map(hostRows().map((host) => [host.id, host.name]));
   for (const row of db.select().from(schema.registryCredential).all()) {
     if (!row.enabled || row.id === excludeId) continue;
     if (normalizeRegistry(row.registry).key !== registryKey) continue;
-    const overlap = parseHostIds(row.hostIds).filter((id) => hostIds.includes(id));
+    const existing = effectiveHostIds(parseIdList(row.hostIds), parseIdList(row.groupIds));
+    const overlap = existing.filter((id) => hostIds.includes(id));
     if (overlap.length > 0) {
       const names = overlap.map((id) => hosts.get(id) ?? id).join(", ");
       throw new ApiError(
@@ -94,18 +145,30 @@ function validateHostOverlap(registryKey: string, hostIds: string[], excludeId?:
 }
 
 function summaryFor(row: RegistryRow): RegistryCredentialSummary {
-  const hostIds = parseHostIds(row.hostIds);
+  const hostIds = parseIdList(row.hostIds);
+  const groupIds = parseIdList(row.groupIds);
   const hosts = new Map(hostRows().map((host) => [host.id, host]));
+  const groups = new Map(groupRows().map((group) => [group.id, group]));
+  const effective = effectiveHostIds(hostIds, groupIds);
   return {
     id: row.id,
     registry: row.registry,
     registryKey: normalizeRegistry(row.registry).key,
     username: row.username,
     hostIds,
-    hosts: hostIds.flatMap((id) => {
-      const host = hosts.get(id);
-      return host ? [{ id: host.id, name: host.name, kind: host.kind }] : [];
+    groupIds,
+    groups: groupIds.flatMap((id) => {
+      const group = groups.get(id);
+      if (!group) return [];
+      const color: GroupColor = isGroupColor(group.color) ? group.color : DEFAULT_GROUP_COLOR;
+      return [{ id: group.id, name: group.name, color }];
     }),
+    hosts: effective
+      .flatMap((id) => {
+        const host = hosts.get(id);
+        return host ? [{ id: host.id, name: host.name, kind: host.kind }] : [];
+      })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     enabled: row.enabled,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -124,9 +187,14 @@ export function listRegistryCredentials(): RegistryCredentialSummary[] {
 
 export function buildDockerConfigForHost(hostId: string): { auths: Record<string, { auth: string }> } {
   const auths: Record<string, { auth: string }> = {};
+  const targetHost = db.select().from(schema.host).where(eq(schema.host.id, hostId)).get();
   for (const row of db.select().from(schema.registryCredential).all()) {
     if (!row.enabled) continue;
-    if (!parseHostIds(row.hostIds).includes(hostId)) continue;
+    const hostIds = parseIdList(row.hostIds);
+    const groupIds = parseIdList(row.groupIds);
+    const matches = hostIds.includes(hostId)
+      || Boolean(targetHost?.groupId && groupIds.includes(targetHost.groupId));
+    if (!matches) continue;
     const secret = openSecret(row.secret);
     if (!secret) continue;
     const registry = normalizeRegistry(row.registry);
@@ -182,8 +250,12 @@ export function createRegistryCredential(
   if (!secret) {
     throw new ApiError(422, "registry_secret_required", "Password or access token is required.");
   }
-  const hostIds = validateHostIds(input.hostIds);
-  validateHostOverlap(registry.key, hostIds);
+  const hostIds = validateHostIds(input.hostIds ?? []);
+  const groupIds = validateGroupIds(input.groupIds ?? []);
+  if (hostIds.length === 0 && groupIds.length === 0) {
+    throw new ApiError(422, "registry_hosts_required", "Select at least one host or group for this registry credential.");
+  }
+  validateHostOverlap(registry.key, effectiveHostIds(hostIds, groupIds));
   const now = new Date();
   const id = crypto.randomUUID();
   db.insert(schema.registryCredential).values({
@@ -192,6 +264,7 @@ export function createRegistryCredential(
     username,
     secret: sealSecret(secret),
     hostIds: JSON.stringify(hostIds),
+    groupIds: JSON.stringify(groupIds),
     enabled: input.enabled ?? true,
     createdAt: now,
     updatedAt: now,
@@ -211,12 +284,13 @@ export function updateRegistryCredential(
   if (!username) {
     throw new ApiError(422, "registry_username_required", "Username is required.");
   }
-  const hostIds = input.hostIds === undefined ? parseHostIds(row.hostIds) : validateHostIds(input.hostIds);
-  if (hostIds.length === 0) {
-    throw new ApiError(422, "registry_hosts_required", "Select at least one host for this registry credential.");
+  const hostIds = input.hostIds === undefined ? parseIdList(row.hostIds) : validateHostIds(input.hostIds);
+  const groupIds = input.groupIds === undefined ? parseIdList(row.groupIds) : validateGroupIds(input.groupIds);
+  if (hostIds.length === 0 && groupIds.length === 0) {
+    throw new ApiError(422, "registry_hosts_required", "Select at least one host or group for this registry credential.");
   }
   const enabled = input.enabled ?? row.enabled;
-  if (enabled) validateHostOverlap(registry.key, hostIds, id);
+  if (enabled) validateHostOverlap(registry.key, effectiveHostIds(hostIds, groupIds), id);
   let secret = row.secret;
   if (input.secret !== undefined) {
     const next = String(input.secret).trim();
@@ -230,6 +304,7 @@ export function updateRegistryCredential(
     username,
     secret,
     hostIds: JSON.stringify(hostIds),
+    groupIds: JSON.stringify(groupIds),
     enabled,
     updatedAt: new Date(),
   }).where(eq(schema.registryCredential.id, id)).run();
