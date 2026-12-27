@@ -8,6 +8,7 @@ const E2E_GROUP_PREFIXES = [
   "E2E Empty ",
   "E2E Mobile Group ",
   "E2E Registry Group ",
+  "E2E Registry Dialog ",
   "E2E Key Group ",
 ];
 
@@ -1037,6 +1038,126 @@ test("scopes a registry credential to a host group", async ({ page }) => {
     if (groupId) await deleteGroupById(page.request, groupId);
     await deleteGroupsByName(page.request, [groupName]);
     await unassignHost(page.request);
+    await cleanupE2EGroups(page.request);
+  }
+});
+
+test("keeps the registry credential dialog footer visible with tall content", async ({ page }) => {
+  test.setTimeout(90_000);
+  await login(page);
+  await cleanupE2EGroups(page.request);
+  const stamp = Date.now();
+  const groupPrefix = `E2E Registry Dialog ${stamp}`;
+  const registry = `e2e-dialog-${stamp}.example.com`;
+  const groupIds: string[] = [];
+  let credentialId: string | null = null;
+  try {
+    const hostsResponse = await page.request.get("/api/hosts");
+    expect(hostsResponse.status()).toBe(200);
+    const hosts = await hostsResponse.json() as Array<{ id: string; kind: string }>;
+    const localHost = hosts.find((host) => host.kind === "local") ?? hosts[0];
+    expect(localHost).toBeTruthy();
+
+    for (let index = 1; index <= 8; index += 1) {
+      const groupResponse = await page.request.post("/api/host-groups", {
+        data: { name: `${groupPrefix} ${String(index).padStart(2, "0")}`, color: "bloom" },
+      });
+      expect(groupResponse.status()).toBe(200);
+      groupIds.push((await groupResponse.json() as HostGroupRow).id);
+    }
+
+    const createdResponse = await page.request.post("/api/registries", {
+      data: {
+        registry,
+        username: "e2e-user",
+        secret: "e2e-registry-secret",
+        hostIds: [localHost.id],
+        groupIds,
+      },
+    });
+    expect(createdResponse.status()).toBe(200);
+    credentialId = (await createdResponse.json() as { id: string }).id;
+
+    await page.goto("/settings?tab=registries");
+    const row = page.locator("tr").filter({ hasText: registry });
+    await expect(row).toBeVisible();
+    await row.getByRole("button", { name: `Edit ${registry}` }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit registry credential" });
+    await expect(dialog).toBeVisible();
+    const body = dialog.locator(".dialog-body");
+    const save = dialog.getByRole("button", { name: "Save credential", exact: true });
+    const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+    await expect(dialog.getByText(`${groupPrefix} 01`, { exact: true })).toBeVisible();
+    await expect(dialog.getByRole("switch", { name: "Enabled" })).toBeAttached();
+
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(viewport);
+      await expect(dialog).toBeVisible();
+
+      const layout = await dialog.evaluate((element) => {
+        const dialogRect = element.getBoundingClientRect();
+        const bodyElement = element.querySelector<HTMLElement>(".dialog-body");
+        const footerElement = element.querySelector<HTMLElement>(".dialog-footer");
+        const footerRect = footerElement?.getBoundingClientRect();
+        if (!bodyElement || !footerRect) throw new Error("Dialog body or footer missing");
+        bodyElement.scrollTop = 0;
+        const maxScroll = bodyElement.scrollHeight - bodyElement.clientHeight;
+        bodyElement.scrollTop = maxScroll;
+        const switchElement = bodyElement.querySelector<HTMLElement>('[role="switch"][aria-label="Enabled"]');
+        const switchRect = switchElement?.getBoundingClientRect();
+        const bodyRect = bodyElement.getBoundingClientRect();
+        const result = {
+          dialogTop: dialogRect.top,
+          dialogBottom: dialogRect.bottom,
+          footerTop: footerRect.top,
+          footerBottom: footerRect.bottom,
+          viewportHeight: window.innerHeight,
+          bodyClientHeight: bodyElement.clientHeight,
+          bodyScrollHeight: bodyElement.scrollHeight,
+          bodyScrollTop: bodyElement.scrollTop,
+          maxScroll,
+          enabledVisible: Boolean(
+            switchRect
+            && switchRect.top >= bodyRect.top
+            && switchRect.bottom <= bodyRect.bottom,
+          ),
+        };
+        bodyElement.scrollTop = 0;
+        return result;
+      });
+      expect(layout.dialogTop).toBeGreaterThanOrEqual(0);
+      expect(layout.dialogBottom).toBeLessThanOrEqual(layout.viewportHeight);
+      expect(layout.footerTop).toBeGreaterThanOrEqual(layout.dialogTop);
+      expect(layout.footerBottom).toBeLessThanOrEqual(layout.dialogBottom);
+      expect(layout.bodyScrollHeight).toBeGreaterThan(layout.bodyClientHeight);
+      expect(layout.maxScroll).toBeGreaterThan(0);
+      expect(layout.bodyScrollTop).toBeGreaterThan(0);
+      expect(layout.enabledVisible).toBe(true);
+
+      await expect(save).toBeInViewport({ ratio: 1 });
+      await expect(cancel).toBeInViewport({ ratio: 1 });
+      await save.click({ trial: true });
+      await cancel.click({ trial: true });
+    }
+
+    const groupList = dialog.locator(".surface-soft").last();
+    const groupListScrollable = await groupList.evaluate((element) => {
+      const scrollable = getComputedStyle(element).overflowY === "auto"
+        && element.scrollHeight > element.clientHeight;
+      element.scrollTop = 60;
+      return scrollable && element.scrollTop > 0;
+    });
+    expect(groupListScrollable).toBe(true);
+
+    await cancel.click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    if (credentialId) {
+      await page.request.delete(`/api/registries/${credentialId}`).catch(() => null);
+    }
+    for (const groupId of groupIds) {
+      await deleteGroupById(page.request, groupId);
+    }
     await cleanupE2EGroups(page.request);
   }
 });
