@@ -16,6 +16,7 @@ import {
   LoaderCircle,
   MemoryStick,
   Network,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -41,6 +42,7 @@ import { useToast } from "../components/Toast";
 import { Badge, Button, Dialog, EmptyState, IconButton, Skeleton } from "../components/ui";
 import { GroupColorDot, groupInfo } from "../components/HostGroups";
 import { HostMaintenanceDialog, type MaintenanceTarget } from "../components/HostMaintenanceDialog";
+import { RenameHostDialog } from "../components/RenameHostDialog";
 import { LogViewer } from "../components/LogViewer";
 import { StatusBadge } from "../components/Status";
 import { formatBytes, formatDate, formatPercent, relativeTime, shortId, titleCase } from "../lib/format";
@@ -95,6 +97,7 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
   const [removeTarget, setRemoveTarget] = useState<DockerContainer | null>(null);
   const [logsTarget, setLogsTarget] = useState<DockerContainer | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [maintenance, setMaintenance] = useState<MaintenanceTarget | null>(null);
 
   const inventoryHost = inventoryQuery.data?.host;
@@ -105,6 +108,8 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
     if (!inventoryHost) return queryHost;
     return {
       ...inventoryHost,
+      name: queryHost.name,
+      slug: queryHost.slug,
       groupId: queryHost.groupId,
       groupName: queryHost.groupName,
       groupColor: queryHost.groupColor,
@@ -280,6 +285,11 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
           </div>
         </div>
         <div className="page-actions">
+          {canAssignHost ? (
+            <Button onClick={() => setRenameOpen(true)} aria-label={`Rename ${host.name}`}>
+              <Pencil size={14} /> Rename
+            </Button>
+          ) : null}
           {canAssignHost ? (
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <label className="sr-only" htmlFor="host-group-select">Group for {host.name}</label>
@@ -553,6 +563,11 @@ export function HostDetailPage({ hostId }: { hostId: string }) {
           />
         ) : null}
       </Dialog>
+
+      <RenameHostDialog
+        host={renameOpen ? { id: host.id, name: host.name } : null}
+        onClose={() => setRenameOpen(false)}
+      />
 
       <HostMaintenanceDialog
         hostId={hostId}

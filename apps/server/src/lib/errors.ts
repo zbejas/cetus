@@ -11,6 +11,12 @@ export class ApiError extends Error {
   }
 }
 
+function isValidationError(error: unknown): error is { status: 422; code: "VALIDATION"; message?: unknown } {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { status?: unknown; code?: unknown };
+  return candidate.status === 422 && candidate.code === "VALIDATION";
+}
+
 export function jsonError(error: unknown) {
   if (error instanceof ApiError) {
     return Response.json(
@@ -23,6 +29,20 @@ export function jsonError(error: unknown) {
         details: error.details,
       },
       { status: error.status },
+    );
+  }
+  if (isValidationError(error)) {
+    return Response.json(
+      {
+        type: "about:blank",
+        title: "validation_error",
+        status: 422,
+        detail: typeof error.message === "string" && error.message.trim()
+          ? error.message
+          : "Request validation failed.",
+        code: "validation_error",
+      },
+      { status: 422 },
     );
   }
   console.error(error);

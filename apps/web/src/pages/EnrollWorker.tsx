@@ -1,17 +1,30 @@
 import { useMemo, useState } from "react";
+import type { CSSProperties, FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft, Check, Copy, KeyRound, Server, ShieldCheck, Terminal } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { useHostGroups, useMe } from "../lib/queries";
 import { useToast } from "../components/Toast";
 import { Button, Input, PageHeader, Badge } from "../components/ui";
-import { cn } from "../lib/format";
 
 interface Enrollment {
   token: string;
   managerUrl: string;
   expiresAt: string;
+  name: string;
+  groupId: string | null;
+  groupName: string | null;
 }
+
+const warningStyle: CSSProperties = {
+  padding: "9px 11px",
+  borderRadius: 8,
+  background: "var(--warn-soft)",
+  border: "1px solid color-mix(in oklab, var(--warn) 40%, transparent)",
+  color: "var(--warn)",
+  fontSize: 12,
+  lineHeight: 1.5,
+};
 
 export function EnrollWorkerPage() {
   const me = useMe();
@@ -29,14 +42,43 @@ export function EnrollWorkerPage() {
   const [copied, setCopied] = useState<string | null>(null);
 
   const isAdmin = me.data?.user?.role === "admin";
+  const trimmedName = name.trim();
+  const selectedGroupId = groupId || null;
+  const selectedGroup = groups.find((group) => group.id === selectedGroupId) ?? null;
+  const nameChanged = Boolean(enrollment && trimmedName !== enrollment.name);
+  const groupChanged = Boolean(enrollment && selectedGroupId !== enrollment.groupId);
+  const bindingChanged = nameChanged || groupChanged;
 
-  async function submit(event: React.FormEvent) {
+  let leftNotice = "";
+  let rightNotice = "";
+  if (enrollment && bindingChanged) {
+    const nextGroup = selectedGroup?.name ?? "Ungrouped";
+    const boundTarget = enrollment.groupName
+      ? `${enrollment.name} in ${enrollment.groupName}`
+      : enrollment.name;
+    const editedTarget = nameChanged && groupChanged
+      ? `${trimmedName || "the edited name"} in ${nextGroup}`
+      : nameChanged
+        ? trimmedName || "the edited name"
+        : nextGroup;
+    leftNotice = `The current token is bound to ${boundTarget}. Create a new token to use ${editedTarget}.`;
+    rightNotice = `This token is still bound to ${boundTarget}. Create a new token to use ${editedTarget}.`;
+  }
+
+  async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const result = await api.enrollHost(name.trim(), groupId || undefined);
-      setEnrollment(result);
+      const normalizedName = name.trim();
+      const group = groups.find((entry) => entry.id === selectedGroupId) ?? null;
+      const result = await api.enrollHost(normalizedName, selectedGroupId ?? undefined);
+      setEnrollment({
+        ...result,
+        name: normalizedName,
+        groupId: selectedGroupId,
+        groupName: group?.name ?? null,
+      });
       toast.success("Worker token created", "It expires in 15 minutes and can be used once.");
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not create an enrollment token.");
@@ -56,7 +98,6 @@ export function EnrollWorkerPage() {
     ? `CETUS_MODE=worker \\
 CETUS_MANAGER_URL=${enrollment.managerUrl} \\
 CETUS_ENROLL_TOKEN=${enrollment.token} \\
-CETUS_WORKER_NAME=${name || "worker"} \\
 CETUS_WORKER_STACKS_DIR=/opt/stacks \\
 CETUS_WORKER_DATA_DIR=/data \\
 bun apps/server/src/worker.ts`
@@ -71,7 +112,6 @@ bun apps/server/src/worker.ts`
       CETUS_MODE: worker
       CETUS_MANAGER_URL: ${enrollment.managerUrl}
       CETUS_ENROLL_TOKEN: ${enrollment.token}
-      CETUS_WORKER_NAME: ${name || "worker"}
       CETUS_WORKER_STACKS_DIR: /opt/stacks
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -119,10 +159,10 @@ bun apps/server/src/worker.ts`
                     onChange={(event) => setName(event.target.value)}
                     placeholder="lxc-media"
                     required
-                    pattern="[a-zA-Z0-9._-]+"
+                    pattern={"[a-zA-Z0-9._\\-]+"}
                     maxLength={80}
                   />
-                  <div className="help">Used for the host chip and audit trail. A random suffix keeps slugs unique.</div>
+                  <div className="help">Saved on the enrollment token and applied when the worker connects. You can rename it later from the host list or host page.</div>
                 </div>
 
                 <div>
@@ -142,14 +182,21 @@ bun apps/server/src/worker.ts`
                   <div className="help">New worker joins this group after enrollment. You can change it later on the host page.</div>
                 </div>
 
+                {enrollment && bindingChanged ? (
+                  <div role="alert" style={warningStyle}>
+                    <div style={{ fontWeight: 600, marginBottom: 2 }}>Current token unchanged</div>
+                    <div>{leftNotice}</div>
+                  </div>
+                ) : null}
+
                 {error ? (
-                  <div style={{ padding: "9px 11px", borderRadius: 8, background: "var(--danger-soft)", border: "1px solid color-mix(in oklab, var(--danger) 35%, transparent)", color: "var(--danger)", fontSize: 12 }}>
+                  <div role="alert" style={{ padding: "9px 11px", borderRadius: 8, background: "var(--danger-soft)", border: "1px solid color-mix(in oklab, var(--danger) 35%, transparent)", color: "var(--danger)", fontSize: 12 }}>
                     {error}
                   </div>
                 ) : null}
 
-                <Button type="submit" variant="primary" loading={loading} disabled={!name.trim()}>
-                  <KeyRound size={14} /> Create enrollment token
+                <Button type="submit" variant="primary" loading={loading} disabled={!trimmedName}>
+                  <KeyRound size={14} /> {enrollment ? "Create new token" : "Create enrollment token"}
                 </Button>
               </form>
 
@@ -172,6 +219,18 @@ bun apps/server/src/worker.ts`
                     <Badge tone="success"><Check size={11} /> ready</Badge>
                     <span className="muted" style={{ fontSize: 11 }}>expires {new Date(enrollment.expiresAt).toLocaleTimeString()}</span>
                   </div>
+
+                  <div className="surface-soft" style={{ padding: "10px 12px", display: "grid", gap: 4, fontSize: 12 }}>
+                    <div>{"Worker name: "}<strong>{enrollment.name}</strong></div>
+                    <div>{"Host group: "}<strong>{enrollment.groupName ?? "Ungrouped"}</strong></div>
+                  </div>
+
+                  {bindingChanged ? (
+                    <div role="alert" style={warningStyle}>
+                      <div style={{ fontWeight: 600, marginBottom: 2 }}>Ready token uses the previous details</div>
+                      <div>{rightNotice}</div>
+                    </div>
+                  ) : null}
 
                   <div>
                     <div className="label">Bare Bun worker</div>

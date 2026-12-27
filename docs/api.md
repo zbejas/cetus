@@ -76,9 +76,21 @@ An MCP key needs `mcp:read` or `mcp:write` plus the resource scope for each tool
 | `apply_all_updates` | `mcp:write`, `updates:apply` | Queue every visible stack with an available image update |
 | `list_host_groups` | `hosts:read` | Host groups with host and stack counts visible to the actor |
 | `create_host_group`, `update_host_group`, `delete_host_group`, `assign_host_group` | `mcp:write`, `hosts:write` | Group create, update, delete, and host assignment or unassignment |
+| `rename_host` | `mcp:write`, `hosts:write` | Rename a host and return its host summary |
 | `run_host_group_action` | `mcp:write`, `stacks:deploy`; `updates:apply` when action is `update` | Start, stop, restart, or update visible stacks in a group or `ungrouped` |
 
-MCP and REST mutations write an audit entry with the actor, target, action, and a short command or argument summary. Host group tools additionally write their `hostgroup.*` or `host.group` entries. Local and worker stacks support compose, env, and metadata edits, delete to trash, lifecycle actions, and managed container actions. Remote stack exec, remote snapshot restore, and remote interactive terminals are not implemented; the API returns `501` and the UI disables those controls. Standalone containers without a Compose project are read-only.
+MCP and REST mutations write an audit entry with the actor, target, action, and a short command or argument summary. Host group tools additionally write their `hostgroup.*` or `host.group` entries. Host rename writes `host.rename` only when the name changes. Local and worker stacks support compose, env, and metadata edits, delete to trash, lifecycle actions, and managed container actions. Remote stack exec, remote snapshot restore, and remote interactive terminals are not implemented; the API returns `501` and the UI disables those controls. Standalone containers without a Compose project are read-only.
+
+### Host names
+
+Worker enrollment requires `name` on `POST /api/hosts/enroll`; the name is trimmed, stored on the one-time token, and applied when the host connects. The host display name is manager-owned after enrollment. Rename any host, including the local manager, with `PATCH /api/hosts/:id` and `{ "name": "..." }` or the `rename_host` MCP tool.
+
+- Request bodies are schema-validated before handlers run. `POST /api/hosts/enroll` requires a string `name` and accepts optional `groupId`; `PATCH /api/hosts/:id` accepts optional `name` and optional `groupId`, where `groupId` is a string or `null` on both routes. Missing required fields, non-string names, and `groupId` values that are not a string or `null` (including arrays such as `[]`) return `422 validation_error`; non-string values are not coerced.
+- String host names trim surrounding whitespace. A string name that is empty or whitespace-only after trimming, longer than 80 characters, or contains control characters or newlines returns `422 host_name_invalid`.
+- Duplicate display names are allowed; the host id is identity. `slug` is immutable after enrollment and defaults to `core` for the local host.
+- `PATCH /api/hosts/:id` accepts `name` and `groupId` together or separately and validates both fields before writing either one. An empty object `{}` with neither field returns `422 host_update_invalid`.
+- Renames write `host.rename` with the previous and next name only when the name changes. Group updates keep their `host.group` audit behavior.
+- The enrollment form guides input with letters, numbers, dots, dashes, and underscores up to 80 characters. The rename dialog and API accept any trimmed 1-80 character name without control characters or newlines. Generated worker snippets omit `CETUS_WORKER_NAME`; that env variable is only an optional legacy fallback for `hello.name`.
 
 ### Host groups
 
@@ -93,8 +105,8 @@ Host group routes require `hosts:read` or `hosts:write`, and group actions requi
 | `GET` | `/api/host-groups/:id/impact` | `hosts:write` | Counts `{ hosts, stacks, tasks, keys, registryCredentials, users }` affected by delete |
 | `DELETE` | `/api/host-groups/:id` | `hosts:write` | Delete the group; hosts become ungrouped and group references are stripped |
 | `POST` | `/api/host-groups/:id/actions` | `stacks:deploy`; `updates:apply` for `update` | Run `start`, `stop`, `restart`, or `update` on a group id or `ungrouped` |
-| `PATCH` | `/api/hosts/:id` | `hosts:write` | Set `groupId` to a group id or `null` to assign or ungroup a host |
-| `POST` | `/api/hosts/enroll` | `hosts:enroll` | Accepts optional `groupId` stored on the one-time enrollment token |
+| `PATCH` | `/api/hosts/:id` | `hosts:write` | Rename a host, set `groupId` to a group id or `null`, or both; at least one field is required |
+| `POST` | `/api/hosts/enroll` | `hosts:enroll` | Requires `name` stored on the one-time enrollment token; accepts optional `groupId` |
 
 Group action requests take `{ "action": "start" | "stop" | "restart" | "update" }` and return `{ "started": [...], "queued": [...], "skipped": [...] }`. Each item has `stackId`, `stackName`, `hostId`, `hostName`, and optional `operationId`, `queueId`, or `reason`. Update actions enqueue through the persistent update queue; lifecycle actions start one compose operation per stack. Offline hosts and workers and stacks with running operations are reported in `skipped`. Stacks outside the actor's access are filtered out before the action. Cetus stacks are excluded from group actions. Group mutations write `hostgroup.create`, `hostgroup.update`, `hostgroup.reorder`, `hostgroup.delete`, `hostgroup.action`, or `host.group` audit rows.
 
@@ -107,6 +119,9 @@ Deleting a group never deletes hosts or stacks. Its hosts become ungrouped, its 
 | `404` | `host_not_found` | Host assignment targets a missing host |
 | `409` | `group_name_exists` | Another group already uses the same name case-insensitively |
 | `422` | `group_name_invalid` | Group name is missing, empty, or longer than 80 characters |
+| `422` | `validation_error` | Request body or parameter schema mismatch: missing required field, missing body, non-string name, or `groupId` that is not a string or `null` |
+| `422` | `host_name_invalid` | String host name is empty or whitespace-only after trimming, longer than 80 characters, or contains control characters or newlines |
+| `422` | `host_update_invalid` | `PATCH /api/hosts/:id` has a valid body shape but includes neither `name` nor `groupId`, such as `{}` |
 | `422` | `group_color_invalid` | Color is not one of the six group tokens |
 | `422` | `group_position_invalid` | Position is not a non-negative integer |
 | `422` | `group_order_invalid` | Order list is not a complete unique list of group ids |

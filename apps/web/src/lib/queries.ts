@@ -147,6 +147,30 @@ export function useAssignHostGroup() {
   });
 }
 
+export function useRenameHost() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ hostId, name }: { hostId: string; name: string }) => api.renameHost(hostId, name),
+    onSuccess: (host) => {
+      client.invalidateQueries({ queryKey: queryKeys.hosts });
+      client.invalidateQueries({ queryKey: queryKeys.host(host.id) });
+      client.invalidateQueries({ queryKey: ["host"] });
+      client.invalidateQueries({ queryKey: queryKeys.inventory(host.id) });
+      client.invalidateQueries({ queryKey: ["inventory"] });
+      client.invalidateQueries({ queryKey: queryKeys.dashboard });
+      client.invalidateQueries({ queryKey: ["stacks"] });
+      client.invalidateQueries({ queryKey: ["stack"] });
+      client.invalidateQueries({ queryKey: ["log-sources"] });
+      client.invalidateQueries({ queryKey: queryKeys.registries });
+      client.invalidateQueries({ queryKey: queryKeys.tasks });
+      client.invalidateQueries({ queryKey: ["task"] });
+      client.invalidateQueries({ queryKey: queryKeys.operations });
+      client.invalidateQueries({ queryKey: queryKeys.updateQueue });
+      client.invalidateQueries({ queryKey: ["audit"] });
+    },
+  });
+}
+
 export function useActionHostGroup() {
   const client = useQueryClient();
   return useMutation({

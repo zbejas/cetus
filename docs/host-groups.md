@@ -68,9 +68,9 @@ When at least one named group exists, the Overview, Stacks, and Hosts pages use 
   - `task_group` rows for the group cascade, so tasks lose that group as a target.
   - The group id is stripped from `api_key.group_ids`, `registry_credential.group_ids`, and `user_grant.group_ids`. When the deleted group was the only remaining scope on a key or user grant, the stale group id is kept so the target stays restricted to no hosts instead of becoming unrestricted; an admin must explicitly repoint or clear it.
   - Registry auth is resynced for the manager and connected workers after membership changes caused by the delete.
-- Assignment uses `PATCH /api/hosts/:id` with `{ "groupId": "<id>" | null }` and `hosts:write`. Hosts cards and the Host detail header show a group selector when the actor has `hosts:write`. Changing assignment triggers a registry credential resync. Audits record `host.group`.
+- Assignment uses `PATCH /api/hosts/:id` with `{ "groupId": "<id>" | null }` and `hosts:write`. The same route renames a host with `{ "name": "..." }`; both fields may be sent together and are validated before either is written. Hosts cards and the Host detail header show a group selector and rename action when the actor has `hosts:write`. Changing assignment triggers a registry credential resync; renaming does not. Audits record `host.group` and `host.rename` as applicable; see [API and MCP](api.md#host-names) for name rules.
 - The Manage groups dialog on the Hosts page creates, renames, recolors, moves groups up or down, and deletes with an impact dialog.
-- Worker enrollment accepts an optional `groupId` on `POST /api/hosts/enroll`. The group id is stored with the one-time token and applied when the worker connects if the group still exists; otherwise the host enrolls ungrouped. The enrollment audit includes the group id.
+- Worker enrollment requires a `name` and accepts an optional `groupId` on `POST /api/hosts/enroll`. The name and group id are stored with the one-time token; the group is applied when the worker connects if it still exists, otherwise the host enrolls ungrouped. The enrollment audit includes the normalized name and group id.
 
 ### Group actions
 
@@ -138,7 +138,7 @@ Group list endpoints and dashboard `hostGroups` count only hosts and stacks the 
 #### Audit coverage
 
 - Group changes write `hostgroup.create`, `hostgroup.update`, `hostgroup.reorder`, `hostgroup.delete` (with impact counts), and `hostgroup.action` (with counts).
-- Host assignment writes `host.group` and enrollment writes `host.enroll` with the group id when one is chosen.
+- Host assignment writes `host.group`, host rename writes `host.rename` only when the name changes, and enrollment writes `host.enroll` with the normalized name and group id when one is chosen.
 - Key creation includes `groupIds` in `key.create`; registry credential writes include `groupIds` in `registry.create`, `registry.update`, and `registry.delete`; grant changes write `user.grants`.
 
 ### API and MCP
@@ -154,8 +154,8 @@ Route conventions, authentication, and error envelopes are owned by [API and MCP
 | `GET` | `/api/host-groups/:id/impact` | `hosts:write` | Count affected hosts, stacks, tasks, keys, registries, and users |
 | `DELETE` | `/api/host-groups/:id` | `hosts:write` | Delete a group and strip references |
 | `POST` | `/api/host-groups/:id/actions` | `stacks:deploy`, or `updates:apply` for update | Run start, stop, restart, or update on a group or `ungrouped` |
-| `PATCH` | `/api/hosts/:id` | `hosts:write` | Assign or clear `groupId` |
-| `POST` | `/api/hosts/enroll` | `hosts:enroll` | Optional `groupId` on the enrollment token |
+| `PATCH` | `/api/hosts/:id` | `hosts:write` | Rename a host and/or assign or clear `groupId`; at least one field is required |
+| `POST` | `/api/hosts/enroll` | `hosts:enroll` | Required `name` and optional `groupId` on the enrollment token |
 
 Existing routes that accept or return group data: `PUT /api/users/:id/grants`, `GET /api/users`, `POST /api/keys`, `GET /api/keys`, `POST` and `PATCH /api/registries`, `GET /api/me`, `PUT /api/preferences`, `GET /api/logs/sources`, and the task routes. Request and response shapes are in [API and MCP](api.md) and [Settings](settings.md).
 
@@ -170,7 +170,7 @@ MCP host group tools:
 | `assign_host_group` | `mcp:write`, `hosts:write` | Assign a host to a group or pass `null` to ungroup |
 | `run_host_group_action` | `mcp:write`, `stacks:deploy`; `updates:apply` for update | Run start, stop, restart, or update on a group id or `ungrouped` |
 
-Both REST and MCP group mutations write their specific `hostgroup.*` or `host.group` audit entry, in addition to the generic `mcp.tool` audit for MCP calls.
+Both REST and MCP group mutations write their specific `hostgroup.*` or `host.group` audit entry, in addition to the generic `mcp.tool` audit for MCP calls. Host rename uses the `rename_host` MCP tool and writes `host.rename` only when the name changes; see [API and MCP](api.md#host-names).
 
 ## Gotchas & invariants
 

@@ -1321,6 +1321,7 @@ const ACTION_LABELS: Record<string, string> = {
   "key.create": "Key created",
   "key.revoke": "Key revoked",
   "host.enroll": "Host enrolled",
+  "host.rename": "Host renamed",
   "service.exec": "Service command",
   "instance.ready": "Instance ready",
 };

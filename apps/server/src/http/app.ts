@@ -52,6 +52,7 @@ import {
   updateRegistryCredential,
 } from "../lib/registries.ts";
 import { setAutoUpdateCooldown } from "../lib/autoUpdateState.ts";
+import { pruneExpiredEnrollmentTokens } from "../lib/enrollmentTokens.ts";
 import { startBackupScheduler, startRetentionScheduler, startUpdateCheckScheduler } from "../lib/scheduler.ts";
 import {
   enqueueUpdateQueue,
@@ -89,6 +90,9 @@ import {
   hostRowToSummary,
   listHosts,
   LOCAL_HOST_ID,
+  normalizeHostName,
+  renameHost,
+  resolveEnrollmentHostName,
 } from "../lib/hosts.ts";
 import {
   createHostGroup,
@@ -862,6 +866,21 @@ const mcpTools = [
     },
   },
   {
+    name: "rename_host",
+    description: "Rename a host. The display name is manager-owned; the slug stays stable and duplicate names are allowed. Requires mcp:write and hosts:write.",
+    scope: "hosts:write",
+    mode: "write",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string" },
+        name: { type: "string", minLength: 1, maxLength: 80 },
+      },
+      required: ["hostId", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "run_host_group_action",
     description: "Start, stop, restart, or update the visible stacks in a host group, or in ungrouped. Requires mcp:write and stacks:deploy, or updates:apply for update.",
     scope: "stacks:deploy",
@@ -1488,6 +1507,24 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
       });
       return host;
     }
+    case "rename_host": {
+      const hostId = String(args.hostId ?? "");
+      const hostRow = getHostRow(hostId);
+      if (!hostRow) throw new ApiError(404, "host_not_found", "Host not found.");
+      assertTarget(actor, hostRow.id, null);
+      const host = await renameHost(hostRow.id, args.name);
+      if (host.name !== hostRow.name) {
+        recordAudit({
+          actor,
+          action: "host.rename",
+          resourceType: "host",
+          resourceId: host.id,
+          hostId: host.id,
+          metadata: { hostId: host.id, name: host.name, previousName: hostRow.name },
+        });
+      }
+      return host;
+    }
     case "run_host_group_action": {
       const groupId = String(args.groupId ?? "");
       const action = String(args.action ?? "");
@@ -1591,7 +1628,7 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
   if (message.type === "hello") {
     const info = message.info ?? {};
     let hostId: string | null = null;
-    let hostName = String(message.name ?? "worker");
+    let hostName = "worker";
     let newSecret: string | null = null;
 
     if (message.token) {
@@ -1608,7 +1645,7 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
         sendWorker(ws, { type: "error", message: "Enrollment token expired." });
         return;
       }
-      hostName = String(parsed.name ?? hostName);
+      hostName = resolveEnrollmentHostName(parsed.name, message.name);
       hostId = `host-${crypto.randomUUID()}`;
       newSecret = crypto.randomBytes(32).toString("base64url");
       const slugBase = hostName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "worker";
@@ -2009,6 +2046,7 @@ async function handleMcp(request: Request) {
 }
 
 export async function createApp() {
+  pruneExpiredEnrollmentTokens();
   await seedAdminFromEnvironment();
   await initializeSelfInfo();
   await syncStacks();
@@ -2418,12 +2456,14 @@ export async function createApp() {
     })
     .post("/api/hosts/enroll", async ({ request, body }) => {
       const actor = await actorForScope(request, "hosts:enroll");
-      const rawGroupId = body.groupId === undefined || body.groupId === null ? null : String(body.groupId).trim();
+      const name = normalizeHostName(body.name);
+      const rawGroupId = body.groupId?.trim() ?? "";
       const groupId = rawGroupId ? validateGroupIds([rawGroupId], "group_unknown")[0] ?? null : null;
+      pruneExpiredEnrollmentTokens();
       const token = crypto.randomBytes(18).toString("base64url");
       const expiresAt = Date.now() + 15 * 60 * 1000;
       const key = `worker-enroll:${hashEnrollToken(token)}`;
-      const value = JSON.stringify({ name: body.name, expiresAt, groupId });
+      const value = JSON.stringify({ name, expiresAt, groupId });
       const now = new Date();
       db.insert(schema.setting).values({ key, value, updatedAt: now }).onConflictDoUpdate({
         target: schema.setting.key,
@@ -2435,13 +2475,13 @@ export async function createApp() {
         actor,
         action: "host.enroll",
         resourceType: "host",
-        metadata: { name: body.name, expiresAt, groupId },
+        metadata: { name, expiresAt, groupId },
         request,
       });
       return { token, managerUrl, expiresAt: new Date(expiresAt).toISOString() };
     }, {
       body: t.Object({
-        name: t.String({ minLength: 1, maxLength: 80 }),
+        name: t.String(),
         groupId: t.Optional(t.Union([t.String(), t.Null()])),
       }),
     })
@@ -2455,20 +2495,62 @@ export async function createApp() {
     .patch("/api/hosts/:id", async ({ request, params, body }) => {
       const actor = await actorForScope(request, "hosts:write");
       assertTarget(actor, params.id, null);
-      const groupId = body.groupId === null ? null : String(body.groupId);
-      const host = await setHostGroup(params.id, groupId);
-      recordAudit({
-        actor,
-        action: "host.group",
-        resourceType: "host",
-        resourceId: params.id,
-        hostId: params.id,
-        metadata: { hostId: params.id, groupId: host.groupId, groupName: host.groupName },
-        request,
-      });
+      const hasName = body.name !== undefined;
+      const hasGroupId = body.groupId !== undefined;
+      if (!hasName && !hasGroupId) {
+        throw new ApiError(422, "host_update_invalid", "Provide a host name or groupId.");
+      }
+      const existing = getHostRow(params.id);
+      if (!existing) throw new ApiError(404, "host_not_found", "Host not found.");
+      const nextName = hasName ? normalizeHostName(body.name) : undefined;
+      let nextGroupId: string | null | undefined;
+      if (hasGroupId) {
+        if (body.groupId === null) {
+          nextGroupId = null;
+        } else {
+          if (typeof body.groupId !== "string") {
+            throw new ApiError(422, "group_unknown", "Group id must be a string or null.");
+          }
+          if (!getHostGroupRow(body.groupId)) {
+            throw new ApiError(404, "group_not_found", "Host group not found.");
+          }
+          nextGroupId = body.groupId;
+        }
+      }
+      let host: Awaited<ReturnType<typeof getHostSummary>> = null;
+      if (hasName) {
+        host = await renameHost(params.id, nextName);
+        if (nextName !== existing.name) {
+          recordAudit({
+            actor,
+            action: "host.rename",
+            resourceType: "host",
+            resourceId: params.id,
+            hostId: params.id,
+            metadata: { hostId: params.id, name: host.name, previousName: existing.name },
+            request,
+          });
+        }
+      }
+      if (hasGroupId) {
+        host = await setHostGroup(params.id, nextGroupId ?? null);
+        recordAudit({
+          actor,
+          action: "host.group",
+          resourceType: "host",
+          resourceId: params.id,
+          hostId: params.id,
+          metadata: { hostId: params.id, groupId: host.groupId, groupName: host.groupName },
+          request,
+        });
+      }
+      if (!host) throw new ApiError(404, "host_not_found", "Host not found.");
       return host;
     }, {
-      body: t.Object({ groupId: t.Union([t.String(), t.Null()]) }),
+      body: t.Object({
+        name: t.Optional(t.String()),
+        groupId: t.Optional(t.Union([t.String(), t.Null()])),
+      }),
     })
     .post("/api/hosts/self-update", async ({ request }) => {
       const actor = await actorForScope(request, "updates:apply");

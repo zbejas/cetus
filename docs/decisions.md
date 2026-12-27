@@ -24,6 +24,7 @@
 | P14 | Host groups are manager-side metadata for organizing hosts by location or segment: one group per host including the local manager, with Ungrouped as the derived fallback and no worker protocol or host file change | Gives the fleet a shared vocabulary for locations and segments without adding a second infrastructure layer. |
 | P15 | Grouped fleet views default when any named group exists, with a persisted Flat/Grouped toggle on Stacks and persisted collapse state on Overview, Stacks, and Hosts; zero named groups keep the existing flat views | Reuses the unified fleet lists while letting grouped fleets switch back to flat. |
 | P16 | Search or jump includes containers from `/api/logs/sources`, respects actor access, and opens the Logs deep link | Shortens the path from fleet search to a container's live logs. |
+| P17 | Host display names are manager-owned after enrollment: the Add worker name is stored on the enrollment token, any host including the local manager can be renamed from the UI, REST, or MCP, the slug stays stable, duplicate names are allowed, and `CETUS_WORKER_NAME` is only an optional legacy fallback | Operators can label hosts without editing worker Compose files or restarting containers; host id and slug remain stable identity. |
 
 ## Architecture
 

@@ -36,7 +36,7 @@ curl -X POST https://cetus.example/api/hosts/enroll \
   -d '{"name":"lxc-media","groupId":"<host-group-id>"}'
 ```
 
-`groupId` is optional. When it is set, the group id is stored with the one-time token and applied when the worker enrolls if the group still exists; otherwise the host enrolls ungrouped. The worker enrollment page shows the same optional group selector.
+`name` is required. It is trimmed and stored on the one-time token as the manager-owned host display name; the worker enrollment page keeps the same required name field and lets you edit the name later from the Hosts list or host page. Editing the enrollment form after a token is created does not change that token; the page shows the token-bound name and group and prompts for a new token to use edited values. `groupId` is optional. When it is set, the group id is stored with the one-time token and applied when the worker enrolls if the group still exists; otherwise the host enrolls ungrouped. Validation rules for host names are in [API and MCP](api.md#host-names); the host slug stays stable and duplicate display names are allowed.
 
 Response:
 
@@ -53,12 +53,13 @@ Response:
 ```bash
 CETUS_MANAGER_URL=wss://cetus.example/api/ws/worker \
 CETUS_ENROLL_TOKEN=one-time-token \
-CETUS_WORKER_NAME=lxc-media \
 CETUS_LOCAL_ADDRESS=lxc-media.lan \
 CETUS_WORKER_STACKS_DIR=/opt/stacks \
 CETUS_WORKER_DATA_DIR=/data \
 bun apps/server/src/worker.ts
 ```
+
+`CETUS_WORKER_NAME` is optional and is only a legacy fallback for the worker `hello.name`. Blank or whitespace values are ignored and the worker uses a stable generated `worker-<suffix>` name. On token enrollment the manager prefers the normalized token name, then a valid normalized `hello.name`, then `worker`. Resumed connections and snapshots always use the stored host name from SQLite, so the worker cannot overwrite the manager-owned name. After enrollment the worker applies the `name` sent in `enrolled` so its inventory host name matches the manager-owned name. Rename a host any time from the Hosts list or host page, `PATCH /api/hosts/:id`, or the `rename_host` MCP tool.
 
 The manager stores only a hash of the enrollment token. The worker consumes the token, receives a host ID and a worker secret, and stores the secret in `CETUS_WORKER_DATA_DIR/worker.json` with mode `0600`. Reconnects use that credential, not the token. Worker secrets are compared in constant time.
 
@@ -95,8 +96,8 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 
 | Direction | Message | Meaning |
 |---|---|---|
-| Worker to manager | `hello` | Token or host ID plus secret, worker name, host info with `localAddress` and `cetusStack` |
-| Manager to worker | `enrolled` | Host ID, optional one-time secret, manager version |
+| Worker to manager | `hello` | Token or host ID plus secret, fallback worker name, host info with `localAddress` and `cetusStack` |
+| Manager to worker | `enrolled` | Host ID, manager-owned host name, optional one-time secret, manager version |
 | Worker to manager | `snapshot` | Host info with `cetusStack`, stacks, services, inventory, and compose/env text with hashes when changed |
 | Worker to manager | `heartbeat` | Liveness |
 | Manager to worker | `command` | Operation ID, stack name, Compose args, optional second command |
@@ -139,8 +140,9 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 
 ## What works
 
-- Enrollment with a 15-minute single-use token and an optional host group.
+- Enrollment with a 15-minute single-use token, a required manager-owned host name, and an optional host group.
 - Reconnect with a stored worker secret.
+- Rename any host, including the local manager, from the Hosts list or host page, `PATCH /api/hosts/:id`, or MCP `rename_host`. The slug stays stable and duplicate names are allowed.
 - Host status and inventory in the manager, with manager-side host groups and grouped fleet views.
 - Remote stack list, services, health, CPU and memory samples. A snapshot reads containers once with `docker ps` and matches Compose project and service labels instead of running `docker compose ps` per stack. Heavy inventory helpers use TTL caches and overlapping snapshot triggers collapse to one follow-up. Compose and env text are omitted when their hashes did not change; the manager keeps the previous cached text for delta snapshots and the worker clears its cache on reconnect so the first snapshot is full.
 - Deploy, start, stop, restart, down, and update through the manager.
