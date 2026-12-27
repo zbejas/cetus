@@ -7,11 +7,23 @@ import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
 import { config } from "../config.ts";
 import { clearUpdateCheck, listUpdateChecks, readUpdateCheck } from "./updateCheckState.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import {
+  classifyCetusStacks,
+  isCetusWorkerStack,
+  isCetusWorkerStackName,
+  parseHostInfoCetusStack,
+  pickPreferredCetusStackCandidate,
+} from "./cetusWorker.ts";
+import { getManagerCetusStackDescriptor, initializeSelfInfo } from "./selfInfo.ts";
 import { listSnapshotFiles, pruneStackSnapshots } from "./snapshots.ts";
 import { safeStackName } from "./stackNames.ts";
 
-export { isCetusWorkerStackName } from "./cetusWorker.ts";
+export {
+  classifyCetusStackRole,
+  isCetusWorkerStack,
+  isCetusWorkerStackName,
+  parseHostInfoCetusStack,
+} from "./cetusWorker.ts";
 export { safeStackName } from "./stackNames.ts";
 import type {
   DockerContainer,
@@ -25,6 +37,7 @@ import type {
 import { getStats, invalidateContainerCache, listContainers } from "./docker.ts";
 import { LOCAL_HOST_ID, ensureLocalHost, getHostRow, hostGroupFields, hostRowToSummary } from "./hosts.ts";
 import {
+  getRemoteHost,
   getRemoteStack,
   requestWorkerComposeWrite,
   requestWorkerMetadataWrite,
@@ -286,7 +299,7 @@ export async function listStacks(hostId?: string): Promise<StackSummary[]> {
   const rows = (hostId
     ? db.select().from(schema.stack).where(eq(schema.stack.hostId, hostId)).all()
     : db.select().from(schema.stack).all())
-    .filter((row) => !isCetusWorkerStackName(row.name, row.projectName));
+    .filter((row) => !isCetusWorkerStack(row));
   const hosts = new Map(db.select().from(schema.host).all().map((row) => [row.id, row]));
   const checks = listUpdateChecks();
   const hasLocalStacks = rows.some((row) => hosts.get(row.hostId)?.kind !== "worker");
@@ -478,17 +491,17 @@ export async function saveStackFiles(
     atomicWrite(path.join(row.dir, "cetus.json"), `${JSON.stringify(input.metadata, null, 2)}\n`);
   }
 
-  const composeText = input.compose ?? current;
-  const compose = parseCompose(composeText);
   const metadata = input.metadata ?? readMetadata(row);
+  const projectName = metadata.projectName ?? row.projectName;
   db.update(schema.stack).set({
     updatedAt: new Date(),
     metadata: JSON.stringify(metadata),
     displayName: metadata.displayName ?? row.displayName,
     description: metadata.description ?? row.description,
     tags: JSON.stringify(metadata.tags ?? parseJson<string[]>(row.tags, [])),
-    projectName: metadata.projectName ?? row.projectName,
+    projectName,
   }).where(eq(schema.stack.id, id)).run();
+  reclassifyHostStacks(row.hostId);
 
   serviceCache.delete(id);
   return (await getStackDetail(id))!;
@@ -532,6 +545,7 @@ async function saveRemoteStackFiles(
     db.update(schema.stack).set({ updatedAt: new Date() }).where(eq(schema.stack.id, row.id)).run();
   }
 
+  reclassifyHostStacks(row.hostId, getRemoteHost(row.hostId)?.stacks);
   serviceCache.delete(row.id);
   const detail = await getStackDetail(row.id);
   if (!detail) throw new ApiError(404, "stack_not_found", "Stack not found.");
@@ -618,18 +632,34 @@ export async function deleteStack(id: string, actorName: string) {
 export function syncRemoteStacks(hostId: string, remoteStacks: RemoteStackSnapshot[]): number {
   const existing = db.select().from(schema.stack).where(eq(schema.stack.hostId, hostId)).all();
   const existingByName = new Map(existing.map((row) => [row.name, row]));
+  const host = getHostRow(hostId);
+  const selfDescriptor = host ? parseHostInfoCetusStack(host.info) : null;
+  const active = remoteStacks.filter((remote) => !isRemoteStackDeleting(hostId, remote.name));
+  const classifications = classifyCetusStacks(
+    active.map((remote) => ({
+      name: remote.name,
+      projectName: remote.projectName,
+      dir: remote.dir,
+      services: remote.services,
+      compose: remote.compose,
+      env: remote.env,
+    })),
+    { self: selfDescriptor },
+  );
   const seen = new Set<string>();
 
-  for (const remote of remoteStacks) {
-    if (isRemoteStackDeleting(hostId, remote.name)) continue;
+  for (let index = 0; index < active.length; index += 1) {
+    const remote = active[index]!;
     seen.add(remote.name);
     const metadata = remote.metadata ?? {};
+    const cetusRole = classifications[index]?.role ?? null;
     const values = {
       hostId,
       name: remote.name,
       dir: remote.dir,
       composeFile: remote.composeFile,
       projectName: remote.projectName,
+      cetusRole,
       status: remote.status,
       displayName: metadata.displayName ?? remote.displayName ?? null,
       description: metadata.description ?? remote.description ?? null,
@@ -642,6 +672,7 @@ export function syncRemoteStacks(hostId: string, remoteStacks: RemoteStackSnapsh
       const changed = current.dir !== values.dir
         || current.composeFile !== values.composeFile
         || current.projectName !== values.projectName
+        || current.cetusRole !== values.cetusRole
         || current.status !== values.status
         || current.displayName !== values.displayName
         || current.description !== values.description
@@ -670,10 +701,21 @@ export function syncRemoteStacks(hostId: string, remoteStacks: RemoteStackSnapsh
 }
 
 export async function syncStacks(): Promise<number> {
-  await ensureLocalHost();
+  await initializeSelfInfo();
+  const managerDescriptor = getManagerCetusStackDescriptor();
+  await ensureLocalHost(managerDescriptor);
   const existing = db.select().from(schema.stack).where(eq(schema.stack.hostId, LOCAL_HOST_ID)).all();
   const existingByName = new Map(existing.map((row) => [row.name, row]));
   const seen = new Set<string>();
+  const scanned: Array<{
+    name: string;
+    dir: string;
+    composeFile: string;
+    metadata: StackMetadata;
+    projectName: string;
+    composeText: string | null;
+    envText: string | null;
+  }> = [];
 
   for (const entry of fs.readdirSync(config.stacksDir, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
@@ -682,19 +724,44 @@ export async function syncStacks(): Promise<number> {
     if (!composeFile) continue;
     seen.add(entry.name);
     const metadata = readMetadataFromDir(dir);
-    const existingRow = existingByName.get(entry.name);
-    const values = {
-      hostId: LOCAL_HOST_ID,
+    scanned.push({
       name: entry.name,
       dir,
       composeFile,
+      metadata,
       projectName: metadata.projectName ?? entry.name,
+      composeText: readTextFile(path.join(dir, composeFile)),
+      envText: readTextFile(path.join(dir, ".env")),
+    });
+  }
+
+  const classifications = classifyCetusStacks(
+    scanned.map((item) => ({
+      name: item.name,
+      projectName: item.projectName,
+      dir: item.dir,
+      compose: item.composeText,
+      env: item.envText,
+    })),
+    { self: managerDescriptor },
+  );
+
+  for (let index = 0; index < scanned.length; index += 1) {
+    const item = scanned[index]!;
+    const existingRow = existingByName.get(item.name);
+    const values = {
+      hostId: LOCAL_HOST_ID,
+      name: item.name,
+      dir: item.dir,
+      composeFile: item.composeFile,
+      projectName: item.projectName,
+      cetusRole: classifications[index]?.role ?? null,
       status: existingRow?.status ?? "unknown",
-      displayName: metadata.displayName ?? existingRow?.displayName ?? null,
-      description: metadata.description ?? existingRow?.description ?? null,
-      tags: JSON.stringify(metadata.tags ?? []),
-      icon: metadata.icon ?? null,
-      metadata: JSON.stringify(metadata),
+      displayName: item.metadata.displayName ?? existingRow?.displayName ?? null,
+      description: item.metadata.description ?? existingRow?.description ?? null,
+      tags: JSON.stringify(item.metadata.tags ?? []),
+      icon: item.metadata.icon ?? null,
+      metadata: JSON.stringify(item.metadata),
       updatedAt: new Date(),
     };
     if (existingRow) {
@@ -713,6 +780,103 @@ export async function syncStacks(): Promise<number> {
   }
 
   return seen.size;
+}
+
+function hasRemoteStackEvidence(remote: RemoteStackSnapshot | undefined): boolean {
+  if (!remote) return false;
+  return typeof remote.compose === "string"
+    || typeof remote.env === "string"
+    || Array.isArray(remote.services);
+}
+
+export function reclassifyHostStacks(hostId: string, remoteStacks?: RemoteStackSnapshot[]): number {
+  const host = getHostRow(hostId);
+  if (!host) return 0;
+  const descriptor = host.kind === "local"
+    ? getManagerCetusStackDescriptor()
+    : parseHostInfoCetusStack(host.info);
+  const rows = db.select().from(schema.stack).where(eq(schema.stack.hostId, hostId)).all();
+  const remoteByName = new Map((remoteStacks ?? []).map((stack) => [stack.name, stack]));
+  const candidates = rows.map((row) => {
+    const remote = remoteByName.get(row.name);
+    let compose = remote?.compose ?? null;
+    let env = remote?.env ?? null;
+    let hasEvidence = hasRemoteStackEvidence(remote);
+    if (!remote && host.kind === "local") {
+      compose = readTextFile(path.join(row.dir, row.composeFile));
+      env = readTextFile(path.join(row.dir, ".env"));
+      hasEvidence = compose !== null;
+    }
+    return {
+      row,
+      hasEvidence,
+      input: {
+        id: row.id,
+        name: row.name,
+        projectName: row.projectName,
+        dir: row.dir,
+        services: remote?.services,
+        compose,
+        env,
+      },
+    };
+  });
+  const classifications = classifyCetusStacks(
+    candidates.map((candidate) => candidate.input),
+    { self: descriptor },
+  );
+  let changed = 0;
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index]!;
+    const classified = classifications[index]!;
+    let role = classified.role;
+    if (role === null && !candidate.hasEvidence && !classified.identityMatched) {
+      role = candidate.row.cetusRole;
+    }
+    if (candidate.row.cetusRole !== role) {
+      db.update(schema.stack).set({ cetusRole: role }).where(eq(schema.stack.id, candidate.row.id)).run();
+      changed += 1;
+    }
+  }
+  if (changed > 0) serviceCache.clear();
+  return changed;
+}
+
+export function findWorkerCetusStackRow(hostId: string): StackRow | null {
+  const host = getHostRow(hostId);
+  const descriptor = host ? parseHostInfoCetusStack(host.info) : null;
+  const rows = db.select().from(schema.stack).where(eq(schema.stack.hostId, hostId)).all();
+  const preferred = (candidates: StackRow[]) => {
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0]!;
+    const byId = new Map(candidates.map((row) => [row.id, row]));
+    const chosen = pickPreferredCetusStackCandidate(
+      candidates.map((row) => {
+        const remote = getRemoteStack(hostId, row.name);
+        return {
+          id: row.id,
+          name: row.name,
+          projectName: row.projectName,
+          dir: row.dir,
+          services: remote?.services,
+          compose: remote?.compose,
+          env: remote?.env,
+        };
+      }),
+      descriptor,
+    );
+    return chosen?.id ? byId.get(chosen.id) ?? candidates[0]! : candidates[0]!;
+  };
+  return preferred(rows.filter((row) => row.cetusRole === "worker"))
+    ?? preferred(rows.filter((row) => row.cetusRole == null && isCetusWorkerStackName(row.name, row.projectName)));
+}
+
+function readTextFile(file: string): string | null {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function readMetadataFromDir(dir: string): StackMetadata {

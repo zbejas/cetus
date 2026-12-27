@@ -5,6 +5,8 @@ services:
     #   context: ..
     #   dockerfile: Dockerfile
     restart: unless-stopped
+    labels:
+      io.zbejas.cetus.role: manager
     ports:
       - "3000:3000"
     volumes:

@@ -11,14 +11,15 @@ Cetus detects image updates and runs the update path. A registry digest sweep co
 | `apps/server/src/lib/composeConfig.ts` | Resolved `docker compose config` service definitions with raw YAML fallback |
 | `apps/server/src/lib/updateCheck.ts` | Local and remote digest lookup, digest comparison, worker-callable check |
 | `apps/server/src/lib/registries.ts` | Registry normalization, sealed credentials, per-host Docker config, cache invalidation |
-| `apps/server/src/lib/selfInfo.ts` | Manager container identity, Compose project, and image for self-update |
+| `apps/server/src/lib/selfInfo.ts` | Manager self identity, project, working directory, image, self-update target check, and Cetus lifecycle protection |
 | `apps/server/src/lib/selfContainer.ts` | Shared container identity lookup for manager and worker self-update |
+| `apps/server/src/lib/cetusWorker.ts` | Cetus stack descriptor parsing, stack role classification, and role-aware helpers |
 | `apps/server/src/lib/selfUpdate.ts` | Backup-tag, health-gated helper script, and detached helper launch |
 | `apps/server/src/lib/updateCheckState.ts` | SQLite cache, previous-result merge, manager orchestration, applied-update bookkeeping |
 | `apps/server/src/lib/autoUpdateRunner.ts` | Pull, `compose up`, health gate, compose and image rollback |
 | `apps/server/src/lib/autoUpdateState.ts` | Per-host, per-registry pull rate-limit cooldown in the `setting` table |
-| `apps/server/src/lib/scheduler.ts` | Six-hour registry sweep, backup tick, and retention job |
-| `apps/server/src/lib/updateQueue.ts` | Persistent manual update queue, ordering, start, finish, and pruning |
+| `apps/server/src/lib/scheduler.ts` | Six-hour registry sweep (skips worker-role stacks), backup tick, and retention job |
+| `apps/server/src/lib/updateQueue.ts` | Persistent manual update queue, ordering, start, finish, and pruning (skips worker-role stacks) |
 | `apps/server/src/lib/operationEvents.ts` | Operation-finished events used to advance the update queue and task targets |
 | `apps/server/src/lib/operations.ts` | Operation creation, worker dispatch, snapshots, applied-update handling, self-update |
 | `apps/server/src/lib/taskRunner.ts` | Task update targets, changed-service narrowing, concurrency, and apply marking |
@@ -53,7 +54,7 @@ compose services -> running container image -> local RepoDigests
 - Results are stored as JSON under `updatecheck:<stackId>` in the `setting` table. On a registry error the previous digests are merged back for display, but that service does not report an available update until a later check succeeds. The failed check is listed in the dashboard failure summary.
 - A successful stack update marks every checked service as applied, so the Dashboard and stack header stop listing it before the next registry sweep. After any stack operation, check entries for services that no longer exist in the compose file are dropped.
 - The manager sweeps stacks 15 seconds after start and every six hours. A stack with a cached check newer than one hour is skipped so restarts do not hammer registries. A failed stack check does not abort the sweep.
-- Cetus worker stacks are hidden from the fleet list, dashboard, registry sweep, and bulk update. Their direct stack URL still works.
+- Worker-role Cetus stacks, identified by `stack.cetus_role`, are hidden from the fleet list, dashboard, registry sweep, and bulk update regardless of stack directory or project name. Their direct stack URL still works.
 
 ### Scheduling through Tasks
 
@@ -105,7 +106,7 @@ snapshot -> pull selected services -> compose up -d
 ### Worker path
 
 - The manager sends `auto-update` with project name, compose file, and update config. The worker runs the same `runAutoUpdate` code and returns `operation.finished` with `autoUpdateStatus`.
-- The worker Cetus stack is hidden from fleet lists, but an update task can target it through `worker.self-update` when the worker supports it. A build before the self-update protocol does not implement the message; update it once manually with the worker compose file, then task and panel updates work.
+- The worker-role Cetus stack is hidden from fleet lists, but an update task or worker self-update lookup finds it by `stack.cetus_role` through `worker.self-update` when the worker supports it. A build before the self-update protocol does not implement the message; update it once manually with the worker compose file, then task and panel updates work.
 - The manager sends `update-check` with a batch of stacks. The worker returns `update-check.result` with one result per stack.
 - The manager sends `metadata.write` when stack metadata changes. A legacy `autoUpdate` block may still be present in `cetus.json`, but Tasks does not read it. The worker acknowledges with `metadata.written`.
 - The manager sends `compose.write` for compose and env edits. The worker validates YAML, snapshots the old compose file, writes atomically, and acknowledges with `compose.written`.
@@ -113,7 +114,7 @@ snapshot -> pull selected services -> compose up -d
 
 ### Manager self-update
 
-The manager stack is a normal stack, so the Update button and an all-stack update task can target the container that runs Cetus. A direct `compose up` from inside that container would kill itself and lose the operation, so Cetus detects its own Compose project and uses a detached helper.
+The manager stack is a normal stack, so the Update button and an all-stack update task can target the container that runs Cetus. A direct `compose up` from inside that container would kill itself and lose the operation, so Cetus detects its own Compose project and working directory or the manager-role stack identity and uses a detached helper.
 
 ```text
 manager detects self container -> writes selfupdate:<operationId> row
@@ -158,7 +159,7 @@ The task routes for scheduled updates are owned by [API and MCP](api.md#tasks). 
 - `compose up` is not given the selected service list during a normal update, so dependencies and sidecars outside `services` are reconciled too. Only the selected services are pulled and health-checked. A runtime dependant recreate adds `--no-deps` and lists only the selected services plus their running dependants.
 - An empty or absent `excludeServices` means no exclusions. Excluding every service leaves nothing to update.
 - Bulk update skips stacks with a running operation, stacks the key cannot target, stacks with no pending digest update, and stacks whose only pending updates are excluded services. It reports started, queued, and skipped stacks in `BulkUpdateResult`.
-- Cetus worker stacks are filtered by the `cetus-worker` stack name or Compose project name. Keep that convention when changing the worker compose file.
+- Worker-role Cetus stacks are filtered by `stack.cetus_role`, which is computed from self identity and descriptor/project/directory matching with legacy `cetus-worker` name or project fallback. See [Worker mode](worker.md) for descriptor fields, matching rules, and legacy fallbacks.
 - Stack summaries reuse one `docker ps` snapshot and skip container stats. Only the stack detail page reads `docker stats`. Do not add per-stack `docker compose ps` calls back to the list path.
 - A scheduled update task with `onlyWhenUpdateAvailable` enabled does not pull when the digest check reports no change, and it narrows the pull to changed services. This keeps a fleet with unchanged images from spending registry pull quota every day.
 - After a rate-limit failure the cooldown pauses only update targets and queued entries that share the failed host and registry for the longer of `CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES` (default 2) and the parsed `retry-after`. Short retry-after delays are retried inside the operation first. A failed target waits for the next task run; use a shorter interval or run the task manually after the quota resets.

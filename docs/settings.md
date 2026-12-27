@@ -19,6 +19,8 @@ These are the only values that must be set outside the database:
 | `CETUS_ADMIN_EMAIL` | none | Required to seed the first admin when the user table is empty |
 | `CETUS_ADMIN_PASSWORD` | none | Required to seed the first admin when the user table is empty |
 | `CETUS_MODE` | `manager` | `manager` or `worker` |
+| `CETUS_WORKER_SNAPSHOT_MS` | `15000` | Worker snapshot and heartbeat loop interval in milliseconds, minimum `5000`, maximum `2147483647`; invalid or out-of-range values fall back to the default |
+| `CETUS_WORKER_STATS_MS` | `30000` | Worker stats sampler interval in milliseconds, minimum `10000`, maximum `2147483647`; invalid or out-of-range values fall back to the default |
 | `CETUS_ALLOW_STACKS_DIR_CHANGE` | `false` | Set `true` to unlock the stacks directory when Docker is detected |
 | `CETUS_BACKUP_ENABLED` | `true` | Set `false` to disable the daily local backup |
 | `CETUS_BACKUP_CRON` | `0 3 * * *` | Five-field backup schedule |
@@ -247,6 +249,7 @@ The response includes `changed`, `reindexRequired`, and the normalized settings 
 - Allowed origins update Cetus origin checks immediately. Restart if a proxy or auth provider still rejects a new origin.
 - Trust proxy applies immediately to audit IP capture and the Better Auth client IP rate-limit key. Cetus injects a trusted client IP header for Better Auth after resolving the forwarding headers or socket address.
 - Port, bind address, data directory, database path, and secret files are bootstrap-only.
+- Worker cadence variables `CETUS_WORKER_SNAPSHOT_MS` and `CETUS_WORKER_STATS_MS` are read when the worker starts. Restart the worker to apply changes.
 - User passwords, API keys, hosts, stacks, host groups, operations, and audit rows already live in SQLite.
 
 ## Related docs

@@ -17,11 +17,11 @@ import type {
 import * as schema from "../db/schema.ts";
 import { isValidCron } from "./cron.ts";
 import { ApiError } from "./errors.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import type { CetusRole } from "./cetusWorker.ts";
 import { validateGroupIds } from "./hostGroups.ts";
 import type { ActorAccess } from "./security.ts";
 import { getStackRow } from "./stacks.ts";
-import { isCetusLifecycleTarget } from "./selfInfo.ts";
+import { isCetusLifecycleStack } from "./selfInfo.ts";
 
 type TaskRow = typeof schema.task.$inferSelect;
 
@@ -40,6 +40,8 @@ export interface TaskStackRef {
   hostId: string;
   name: string;
   projectName: string;
+  cetusRole?: CetusRole | null;
+  dir?: string | null;
   displayName?: string | null;
 }
 
@@ -292,7 +294,7 @@ export function validateTaskInput(input: unknown, options: TaskValidationOptions
     const stack = lookupStack(stackId);
     if (!stack) fail("task_stack_not_found", "A targeted stack no longer exists.");
     seenStacks.add(stackId);
-    if (isLifecycleAction(action) && (isCetusLifecycleTarget(stack) || isCetusWorkerStackName(stack.name, stack.projectName))) {
+    if (isLifecycleAction(action) && isCetusLifecycleStack(stack)) {
       fail("task_cetus_target_forbidden", "Lifecycle tasks cannot target the Cetus manager or a Cetus worker stack.");
     }
     if (rawTarget.services !== undefined && !Array.isArray(rawTarget.services)) {

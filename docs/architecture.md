@@ -19,9 +19,11 @@ Run one manager per SQLite database. The schedulers and worker registry are in-p
 | `apps/server/src/db/schema.ts` | Drizzle table definitions used by the server |
 | `apps/server/src/lib/docker.ts` | Docker CLI and Compose helpers, inventory, stats, log reads |
 | `apps/server/src/lib/hostGroups.ts` | Host group CRUD, reorder, impact, delete cleanup, host assignment, group id validation |
-| `apps/server/src/lib/stacks.ts` | Stack scan, compose and metadata reads and writes, validation, snapshots |
+| `apps/server/src/lib/stacks.ts` | Stack scan, role classification on sync, worker Cetus stack lookup, compose and metadata reads and writes, validation, snapshots |
+| `apps/server/src/lib/cetusWorker.ts` | Cetus stack descriptor parsing, identity matching, role classification, and role-aware helpers |
 | `apps/server/src/lib/operations.ts` | Operation lifecycle, compose actions, output capture, notification dispatch |
-| `apps/server/src/lib/selfContainer.ts` | Container identity lookup used by manager and worker self-update |
+| `apps/server/src/lib/selfContainer.ts` | Container identity lookup for manager and worker self-update and stack classification |
+| `apps/server/src/lib/selfInfo.ts` | Manager self identity, self-update target check, and Cetus lifecycle protection |
 | `apps/server/src/lib/selfUpdate.ts` | Detached self-update helper script, rollback tag, and helper launch |
 | `apps/server/src/lib/updateQueue.ts` | Persistent manual update queue and serial manager |
 | `apps/server/src/lib/operationEvents.ts` | Operation-finished events used to advance the update queue |
@@ -103,7 +105,7 @@ The manager is the only public HTTP surface. A worker opens one outbound WebSock
 1. `apps/server/src/index.ts` reads `CETUS_MODE`. `worker` imports `worker.ts`; every other value applies a pending restore, then starts the manager.
 2. `config.ts` reads bootstrap environment variables, then overlays stored `settings.*` rows, and creates or reads the master key and auth secret.
 3. `db/index.ts` opens SQLite, enables WAL, foreign keys, and a busy timeout, then applies `CREATE_SQL`.
-4. `createApp()` seeds the first admin when the user table is empty and the bootstrap credentials are set, syncs the stacks directory, migrates legacy schedules into tasks, and starts the task, update-check, update-queue, backup, and retention schedulers.
+4. `createApp()` seeds the first admin when the user table is empty and the bootstrap credentials are set, initializes manager self identity, syncs the stacks directory with `stack.cetus_role` classification, migrates legacy schedules into tasks, and starts the task, update-check, update-queue, backup, and retention schedulers.
 5. Elysia binds the routes and begins listening on `CETUS_PORT`.
 
 ### Request flow
@@ -132,7 +134,7 @@ Most API requests resolve an actor from a session cookie or an API key, check th
 |---|---|
 | Stack files under `CETUS_STACKS_DIR` | Compose YAML, optional `.env`, optional `cetus.json`, `.cetus/snapshots/` |
 | SQLite `host_group` | Host group name, color, position, and order |
-| SQLite `host`, `stack`, `snapshot` | Host group assignment, index and metadata for hosts, stacks, and snapshots |
+| SQLite `host`, `stack`, `snapshot` | Host group assignment, host self descriptor in `host.info.cetusStack`, stack index, `stack.cetus_role` (`manager`, `worker`, or null), metadata, and snapshots |
 | SQLite `operation`, `audit_log` | Operation output and audit history |
 | SQLite `task`, `task_group`, `task_target`, `task_run`, `task_run_target` | Task definitions, group and selected targets, run status, and operation links |
 | SQLite `user`, `session`, `account`, `verification` | better-auth identity and sessions |
@@ -156,7 +158,7 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 - `PRAGMA optimize` runs at startup and after the daily retention delete. `PRAGMA wal_checkpoint(TRUNCATE)` follows the retention delete so the WAL file shrinks.
 - Indexes cover the query shapes that grow with fleet size: host group assignment, stack host and status counts, operation stack/status and start time, audit stack and time, notification delivery time, session expiry, and verification identifiers.
 - `listStacks` reads one `docker ps -a` snapshot and reuses it for every stack. It skips `docker stats`. Stack detail reads container stats only for the stack being viewed.
-- Worker snapshots read containers with one `docker ps` call and send compose and env text only when their hashes change. The manager merges delta snapshots with the previous cached text and skips unchanged stack rows; worker host heartbeats and snapshot metadata writes are throttled to once a minute when nothing changed.
+- Worker snapshots read containers with one fresh `docker ps` call every 15 seconds by default, keeping stack and container status current, and send compose and env text only when their hashes change. Heavy inventory helpers are TTL-cached in `docker.ts` with in-flight coalescing and successful-result-only caching: Docker info and system df for 5 minutes, images, volumes, networks, and disk usage for 60 seconds, plus the manager's 1.5 second container cache. Successful worker and local manager mutations invalidate these caches with generation guards. Snapshot triggers are single-flight with at most one queued follow-up. The manager merges delta snapshots with the previous cached text and skips unchanged stack rows; worker host heartbeats and snapshot metadata writes are throttled to once a minute when nothing changed.
 - Update-check rows are read with a primary-key range on the `setting` table instead of scanning every setting.
 - Due tasks use `task_enabled_next_idx` on `task(enabled, next_run_at)`. Run history reads by task and start time, and target rows are indexed by run and operation id.
 - The operations list is compact by default in the browser: it omits retained output, and the Activity dialog fetches the full output for the selected operation.
@@ -177,16 +179,19 @@ The worker sends `hello` with either a one-time enrollment token or a stored hos
 
 Host groups are manager-side metadata only. An enrollment token may store an optional `groupId` that is applied when the host connects if the group still exists; no worker protocol message changes. Remote stacks inherit the host's group in unified views. Moving a host between groups or deleting a group resyncs registry auth with connected workers.
 
+Workers send a `cetusStack` descriptor in `hello` and `snapshot` info with role `worker` plus container ID, Compose project, service, working directory, and image reference. The manager stores it in `host.info`, reclassifies existing stacks on `hello`, and recomputes `stack.cetus_role` during snapshot sync and local scans. Role classification matches container ID, project name, or normalized working directory, with compose marker and legacy literal fallbacks for older workers. Unrelated stacks that merely use the Cetus image are not classified.
+
 Enrollment tokens expire after 15 minutes and are single use. Reconnects use the secret in `data-worker/worker.json`. The protocol and remote capability limits are owned by [Worker mode](worker.md).
 
 ### Background work
 
+- Workers send a snapshot and heartbeat on one loop every 15 seconds by default (`CETUS_WORKER_SNAPSHOT_MS`, minimum 5000) and sample stats every 30 seconds by default (`CETUS_WORKER_STATS_MS`, minimum 10000) after one awaited startup refresh. Invalid cadence values fall back to the default. Snapshot triggers are coalesced to one running snapshot plus at most one follow-up. See [Worker mode](worker.md).
 - The update-check sweep runs 15 seconds after boot and then every six hours. It skips stacks checked in the last hour and stacks currently updating.
 - The task scheduler ticks every 15 seconds, starts due tasks, catches up missed one-time tasks and records missed recurring ticks at boot, and computes next runs in each task timezone. All-stack and group targets resolve live at run time; runs resolve with the creator's current grants. Update targets run concurrently up to `CETUS_TASK_CONCURRENCY` (default 2); lifecycle targets run sequentially. See [Tasks](tasks.md).
 - Group actions dispatch lifecycle operations per stack and enqueue update actions through the persistent update queue. They skip offline hosts and stacks with running operations, exclude Cetus stacks, and write `hostgroup.action` audit rows. See [Host groups](host-groups.md).
 - A failed registry pull that matches a structured rate limit records a cooldown for that host and registry only. Short `retry-after` delays retry inside the update operation first; the cooldown default is 2 minutes (`CETUS_PULL_RATE_LIMIT_BACKOFF_MINUTES`).
 - Manual fleet updates use the persistent `update_queue` table. The manager starts one entry at a time by default, advances when the operation finishes, keeps paused entries queued while unaffected hosts and registries continue, and keeps the queue across restarts.
-- Cetus worker stacks are hidden from fleet lists, update sweeps, and bulk updates. Update tasks can still target a Cetus stack through the manager or worker self-update helper; lifecycle tasks exclude every Cetus stack. Group actions exclude Cetus stacks entirely.
+- Worker-role Cetus stacks are hidden from fleet lists, update sweeps, update queues, and bulk updates regardless of stack directory or project name. Update tasks can still target a Cetus stack through the manager or worker self-update helper; lifecycle tasks exclude every manager-role and worker-role Cetus stack. Group actions exclude Cetus stacks entirely by role and self identity.
 - Update execution runs the health gate and rolls back to the previous compose file and image ids on failure. The health gate reads real healthcheck intervals and treats intervals longer than the grace period as informational. See [Updates](updates.md).
 - The backup scheduler ticks every minute, runs a daily backup at `CETUS_BACKUP_CRON`, and prunes older archives to `CETUS_BACKUP_KEEP`. See [Backups](backups.md).
 - The retention job runs daily and deletes audit rows older than `CETUS_AUDIT_RETENTION_DAYS`, notification deliveries older than `CETUS_NOTIFICATION_RETENTION_DAYS`, finished operations and their log files older than `CETUS_OPERATION_RETENTION_DAYS`, expired sessions and verification rows, task runs older than 30 days and all but the newest 200 runs per task, local snapshot history beyond `CETUS_SNAPSHOT_KEEP`, and orphan `updatecheck:` and `autoupdate.next:` settings for deleted or hidden stacks.

@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS stack (
   dir TEXT NOT NULL,
   compose_file TEXT NOT NULL DEFAULT 'compose.yaml',
   project_name TEXT NOT NULL,
+  cetus_role TEXT,
   status TEXT NOT NULL DEFAULT 'unknown',
   display_name TEXT,
   description TEXT,

@@ -37,7 +37,7 @@ import {
 import {
   composeLogs,
   docker,
-  invalidateContainerCache,
+  invalidateInventoryCaches,
   listContainers,
   runCommand,
 } from "../lib/docker.ts";
@@ -90,7 +90,6 @@ import {
   listHosts,
   LOCAL_HOST_ID,
 } from "../lib/hosts.ts";
-import { isCetusWorkerStackName } from "../lib/cetusWorker.ts";
 import {
   createHostGroup,
   deleteHostGroup,
@@ -108,9 +107,11 @@ import { loadComposeServices, parseComposeServicesFromText, resolveUpdateCompose
 import {
   clearRemoteStackDeleting,
   createStack,
+  findWorkerCetusStackRow,
   getStackDetail,
   getStackRow,
   listStacks,
+  reclassifyHostStacks,
   restoreSnapshot,
   validateStackMetadata,
   saveStackFiles,
@@ -145,7 +146,7 @@ import {
 } from "../lib/tasks.ts";
 import { migrateAutoUpdateSchedules } from "../lib/taskMigration.ts";
 import { startTaskScheduler } from "../lib/taskScheduler.ts";
-import { initializeSelfInfo, isCetusLifecycleTarget } from "../lib/selfInfo.ts";
+import { initializeSelfInfo, isCetusLifecycleStack } from "../lib/selfInfo.ts";
 import { getStats, refreshStats, startStatsSampler } from "../lib/docker.ts";
 import {
   addPendingWorker,
@@ -400,6 +401,7 @@ async function runContainerAction(input: {
       { timeoutMs: 30_000 },
     );
     if (result.exitCode !== 0) throw new ApiError(500, "docker_error", result.stderr || "Docker action failed.");
+    invalidateInventoryCaches();
     output = `${result.stdout}${result.stderr}`;
   }
 
@@ -425,10 +427,10 @@ async function runHostMaintenance(hostId: string, spec: MaintenanceInput): Promi
     return requestWorkerMaintenance(hostId, spec);
   }
   const result = await docker(maintenanceArgs(spec), { timeoutMs: 3 * 60_000 });
-  invalidateContainerCache();
   if (result.exitCode !== 0) {
     throw new ApiError(500, "docker_error", result.stderr || result.stdout || "Docker maintenance failed.");
   }
+  invalidateInventoryCaches();
   return `${result.stdout}${result.stderr}`;
 }
 
@@ -1040,10 +1042,7 @@ async function runHostGroupAction(
   for (const stack of candidates) {
     const row = getStackRow(stack.id);
     if (!row) continue;
-    if (
-      isCetusWorkerStackName(row.name, row.projectName)
-      || isCetusLifecycleTarget({ hostId: row.hostId, projectName: row.projectName })
-    ) {
+    if (isCetusLifecycleStack(row)) {
       continue;
     }
     const host = getHostRow(row.hostId);
@@ -1669,6 +1668,7 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
 
     workerConnections.set(ws.id, hostId);
     removePendingWorker(ws.id);
+    reclassifyHostStacks(hostId, getRemoteHost(hostId)?.stacks);
     registerWorker({
       hostId,
       name: hostName,
@@ -2010,12 +2010,12 @@ async function handleMcp(request: Request) {
 
 export async function createApp() {
   await seedAdminFromEnvironment();
+  await initializeSelfInfo();
   await syncStacks();
   await refreshStats();
   startStatsSampler();
   await getHostInventory(LOCAL_HOST_ID);
   applyManagerRegistryConfig();
-  await initializeSelfInfo();
   await reconcileSelfUpdates();
   migrateAutoUpdateSchedules();
 
@@ -2490,8 +2490,7 @@ export async function createApp() {
           skipped.push({ hostId: host.id, hostName: host.name, reason: "Worker is offline." });
           continue;
         }
-        const workerStack = db.select().from(schema.stack).where(eq(schema.stack.hostId, host.id)).all()
-          .find((row) => isCetusWorkerStackName(row.name, row.projectName));
+        const workerStack = findWorkerCetusStackRow(host.id);
         if (!workerStack) {
           skipped.push({ hostId: host.id, hostName: host.name, reason: "The worker Cetus stack is not indexed yet." });
           continue;
@@ -2532,8 +2531,7 @@ export async function createApp() {
       if (summary.status !== "online") {
         throw new ApiError(422, "worker_offline", "This worker is offline. Start it before updating.");
       }
-      const workerStack = db.select().from(schema.stack).where(eq(schema.stack.hostId, params.id)).all()
-        .find((row) => isCetusWorkerStackName(row.name, row.projectName));
+      const workerStack = findWorkerCetusStackRow(params.id);
       if (!workerStack) {
         throw new ApiError(422, "worker_stack_missing", "The worker Cetus stack is not indexed yet. Wait for the next worker snapshot.");
       }

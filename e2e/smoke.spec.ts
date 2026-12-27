@@ -26,17 +26,17 @@ async function signIn(page: Page, email: string, password: string) {
   const submit = page.getByRole("button", { name: /enter fleet/i });
   await submit.click();
 
-  // better-auth allows three sign-ins per 10 seconds per client. The suite has
-  // isolated contexts, so a fourth test can hit that limit while previous
-  // tests are still inside the window. Retry once after it clears instead of
-  // serialising every test behind a fixed delay.
-  const rateLimited = page.getByText("Too many requests. Please try again later.");
+  // Cetus limits sign-ins to 20 per minute per client and better-auth allows
+  // three per 10 seconds. A fast pass over the full serial suite can hit a
+  // limit while earlier tests are still inside the window. Wait for the
+  // longest window to clear, then retry once.
+  const rateLimited = page.getByText(/Request failed with 429|Too many requests/);
   await Promise.race([
     page.waitForURL(/\/$/, { timeout: 9_000 }).catch(() => null),
     rateLimited.waitFor({ state: "visible", timeout: 9_000 }).catch(() => null),
   ]);
   if (await rateLimited.isVisible().catch(() => false)) {
-    await page.waitForTimeout(10_500);
+    await page.waitForTimeout(61_000);
     await submit.click();
   }
 

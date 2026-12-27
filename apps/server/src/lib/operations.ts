@@ -9,7 +9,7 @@ import type { Actor, Operation, OperationType } from "@shared/types.ts";
 import { DEFAULT_TASK_UPDATE_OPTIONS } from "@shared/tasks.ts";
 import { recordAudit } from "./security.ts";
 import { getHostRow, workerSelfUpdateSupported } from "./hosts.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import { isCetusWorkerStack } from "./cetusWorker.ts";
 import { sendToWorker } from "./remote.ts";
 import {
   clearRemoteStackDeleting,
@@ -28,6 +28,7 @@ import { notifyEvent } from "./notifications.ts";
 import { getSelfInfo, isSelfUpdateTarget } from "./selfInfo.ts";
 import { refreshManagerRegistryConfig } from "./registries.ts";
 import { emitOperationFinished } from "./operationEvents.ts";
+import { invalidateInventoryCaches } from "./docker.ts";
 import {
   buildSelfUpdateScript,
   removeSelfUpdateTag,
@@ -482,7 +483,7 @@ async function reconcileSelfUpdatesOnce() {
   )).all();
   for (const operation of stale) {
     const stackRow = operation.stackId ? getStackRow(operation.stackId) : null;
-    if (!stackRow || !isCetusWorkerStackName(stackRow.name, stackRow.projectName)) continue;
+    if (!stackRow || !isCetusWorkerStack(stackRow)) continue;
     const host = operation.hostId ? getHostRow(operation.hostId) : null;
     if (host?.status === "online") continue;
     appendOutput(operation.id, "\n[cetus] Worker did not report back after the update. Marking the operation failed.\n");
@@ -508,7 +509,7 @@ export function startComposeOperation(input: ComposeOperationInput): Operation {
   if (input.type === "update" && isSelfUpdateTarget(stackRow)) {
     return startSelfUpdateOperation(stackRow, input.actor, input.request, { trigger: "manual" });
   }
-  if (input.type === "update" && owner?.kind === "worker" && isCetusWorkerStackName(stackRow.name, stackRow.projectName)) {
+  if (input.type === "update" && owner?.kind === "worker" && isCetusWorkerStack(stackRow)) {
     return startWorkerSelfUpdateOperation(stackRow, input.actor, input.request, { trigger: "manual" });
   }
   if (owner?.kind !== "worker" && ["deploy", "update", "down"].includes(input.type)) {
@@ -586,6 +587,7 @@ export function startComposeOperation(input: ComposeOperationInput): Operation {
         exitCode = await run(input.argsAfter);
       }
       const status = exitCode === 0 ? "success" : "failed";
+      if (status === "success") invalidateInventoryCaches();
       finishOperation(operation.id, status, exitCode);
       if (status === "success" && input.type === "update") {
         markUpdateApplied(stackRow.id);
@@ -625,7 +627,7 @@ export function startAutoUpdateOperation(
     });
   }
   const owner = getHostRow(stackRow.hostId);
-  if (isCetusWorkerStackName(stackRow.name, stackRow.projectName) && owner?.kind === "worker") {
+  if (isCetusWorkerStack(stackRow) && owner?.kind === "worker") {
     return startWorkerSelfUpdateOperation(stackRow, actor, request, {
       trigger: options.trigger,
       config: { ...config, respectUpdateLabels },
@@ -723,6 +725,7 @@ export function startAutoUpdateOperation(
         );
       }
       const succeeded = result.status === "success" || result.status === "skipped";
+      if (result.status === "success") invalidateInventoryCaches();
       finishOperation(operation.id, succeeded ? "success" : "failed", succeeded ? 0 : 1);
       await refreshStackAfterOperation(stackRow.id, result.status === "success");
       if (result.status === "success") {
@@ -805,6 +808,7 @@ export function startDeleteOperation(stackId: string, actor: Actor, request?: Re
       await Promise.all([pump(proc.stdout), pump(proc.stderr, "[stderr] ")]);
       const exitCode = await proc.exited;
       if (exitCode === 0) {
+        invalidateInventoryCaches();
         const target = path.join(config.trashDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${stackRow.name}`);
         moveToTrash(stackRow.dir, target);
         db.delete(schema.stack).where(eq(schema.stack.id, stackRow.id)).run();

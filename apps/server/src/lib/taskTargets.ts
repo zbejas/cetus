@@ -1,9 +1,9 @@
 import type { TaskAction, TaskTargetInput, TaskTargetMode, TaskTargetView, TaskUpdateOptions } from "@shared/tasks.ts";
 import { db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
-import { isCetusWorkerStackName } from "./cetusWorker.ts";
+import type { CetusRole } from "./cetusWorker.ts";
 import type { ActorAccess } from "./security.ts";
-import { isCetusLifecycleTarget } from "./selfInfo.ts";
+import { isCetusLifecycleStack } from "./selfInfo.ts";
 import { readMetadata } from "./stacks.ts";
 import type { TaskKeyRestrictions } from "./taskConfig.ts";
 
@@ -12,6 +12,8 @@ export interface TaskTargetStack {
   hostId: string;
   name: string;
   projectName: string;
+  dir?: string | null;
+  cetusRole?: CetusRole | null;
   displayName: string;
   status: string;
 }
@@ -49,8 +51,13 @@ export interface TaskTargetResolution {
 }
 
 function defaultIsCetusLifecycle(stack: TaskTargetStack) {
-  return isCetusWorkerStackName(stack.name, stack.projectName)
-    || isCetusLifecycleTarget({ hostId: stack.hostId, projectName: stack.projectName });
+  return isCetusLifecycleStack({
+    hostId: stack.hostId,
+    name: stack.name,
+    projectName: stack.projectName,
+    dir: stack.dir,
+    cetusRole: stack.cetusRole,
+  });
 }
 
 function normalizeNames(value: string[] | undefined): string[] {
@@ -286,6 +293,8 @@ function toTargetStack(row: typeof schema.stack.$inferSelect): TaskTargetStack {
     hostId: row.hostId,
     name: row.name,
     projectName: row.projectName,
+    dir: row.dir,
+    cetusRole: row.cetusRole ?? null,
     displayName: row.displayName || readMetadata(row).displayName || row.name,
     status: row.status,
   };

@@ -17,6 +17,7 @@ import {
   getDockerInfo,
   getStats,
   getSystemDf,
+  invalidateInventoryCaches,
   listContainers,
   listImages,
   listNetworks,
@@ -29,6 +30,7 @@ import { runAutoUpdate } from "./lib/autoUpdateRunner.ts";
 import { checkComposeUpdates, clearRemoteDigestCache } from "./lib/updateCheck.ts";
 import { config } from "./config.ts";
 import { getSelfContainerInfo, type SelfContainerInfo } from "./lib/selfContainer.ts";
+import { buildCetusStackDescriptor } from "./lib/cetusWorker.ts";
 import { mergeDockerConfig, readAmbientDockerConfig, writeDockerConfig } from "./lib/dockerConfig.ts";
 import {
   buildSelfUpdateScript,
@@ -39,6 +41,8 @@ import {
 import { maintenanceArgs, parseMaintenanceInput } from "./lib/maintenance.ts";
 import { pruneStackSnapshots } from "./lib/snapshots.ts";
 import { safeStackName } from "./lib/stackNames.ts";
+import { createSnapshotCoalescer } from "./lib/snapshotCoalescer.ts";
+import { parseWorkerCadence } from "./lib/workerCadence.ts";
 
 const managerUrl = process.env.CETUS_MANAGER_URL ?? "ws://127.0.0.1:3000/api/ws/worker";
 const enrollToken = process.env.CETUS_ENROLL_TOKEN;
@@ -57,10 +61,12 @@ fs.mkdirSync(dockerConfigDir, { recursive: true, mode: 0o700 });
 process.env.DOCKER_CONFIG = dockerConfigDir;
 
 const selfInfo: SelfContainerInfo | null = await getSelfContainerInfo();
+const cetusStack = buildCetusStackDescriptor("worker", selfInfo);
 const selfUpdateFile = path.join(dataDir, "self-update.json");
+const cadence = parseWorkerCadence();
 let latestRegistryAuth: { auths?: Record<string, unknown> } = { auths: {} };
 await refreshStats();
-startStatsSampler();
+startStatsSampler(cadence.statsMs, { refreshImmediately: false });
 pruneWorkerSnapshots();
 setInterval(pruneWorkerSnapshots, 6 * 60 * 60 * 1_000).unref?.();
 
@@ -257,56 +263,61 @@ function send(payload: Record<string, unknown>) {
   return false;
 }
 
-async function sendSnapshot() {
+async function runSnapshot() {
   if (!enrolled) return;
-  try {
-    const [info, containers] = await Promise.all([getDockerInfo(), listContainers(true)]);
-    const stacks = await scanStacks(containers);
-    const inventory = await buildInventory(stacks, info, containers);
-    const payloadStacks = stacks.map((stack) => {
-      const composeHash = hashText(stack.compose);
-      const envHash = hashText(stack.env);
-      const cached = snapshotCache.get(stack.name);
-      const changed = !cached || cached.composeHash !== composeHash || cached.envHash !== envHash;
-      const { compose, env, ...rest } = stack;
-      return {
-        ...rest,
-        composeHash,
-        envHash,
-        ...(changed ? { compose, env } : {}),
-      };
-    });
-    const sent = send({
-      type: "snapshot",
-      name: workerName,
-      info: {
-        dockerVersion: info?.serverVersion ?? null,
-        os: info?.os ?? null,
-        arch: info?.architecture ?? null,
-        cpus: info?.cpus ?? null,
-        memory: info?.memory ?? null,
-        cetusVersion: config.version,
-        selfUpdateSupported: Boolean(selfInfo),
-        localAddress: config.localAddress,
-      },
-      stacks: payloadStacks,
-      inventory,
-    });
-    if (sent) {
-      const names = new Set(payloadStacks.map((stack) => stack.name));
-      for (const name of snapshotCache.keys()) {
-        if (!names.has(name)) snapshotCache.delete(name);
-      }
-      for (const stack of payloadStacks) {
-        snapshotCache.set(stack.name, {
-          composeHash: stack.composeHash,
-          envHash: stack.envHash,
-        });
-      }
+  const [info, containers] = await Promise.all([getDockerInfo(), listContainers(true)]);
+  const stacks = await scanStacks(containers);
+  const inventory = await buildInventory(stacks, info, containers);
+  const payloadStacks = stacks.map((stack) => {
+    const composeHash = hashText(stack.compose);
+    const envHash = hashText(stack.env);
+    const cached = snapshotCache.get(stack.name);
+    const changed = !cached || cached.composeHash !== composeHash || cached.envHash !== envHash;
+    const { compose, env, ...rest } = stack;
+    return {
+      ...rest,
+      composeHash,
+      envHash,
+      ...(changed ? { compose, env } : {}),
+    };
+  });
+  const sent = send({
+    type: "snapshot",
+    name: workerName,
+    info: {
+      dockerVersion: info?.serverVersion ?? null,
+      os: info?.os ?? null,
+      arch: info?.architecture ?? null,
+      cpus: info?.cpus ?? null,
+      memory: info?.memory ?? null,
+      cetusVersion: config.version,
+      selfUpdateSupported: Boolean(selfInfo),
+      localAddress: config.localAddress,
+      cetusStack,
+    },
+    stacks: payloadStacks,
+    inventory,
+  });
+  if (sent) {
+    const names = new Set(payloadStacks.map((stack) => stack.name));
+    for (const name of snapshotCache.keys()) {
+      if (!names.has(name)) snapshotCache.delete(name);
     }
-  } catch (error) {
-    console.error("[cetus-worker] snapshot failed", error);
+    for (const stack of payloadStacks) {
+      snapshotCache.set(stack.name, {
+        composeHash: stack.composeHash,
+        envHash: stack.envHash,
+      });
+    }
   }
+}
+
+const snapshotCoalescer = createSnapshotCoalescer(runSnapshot, (error) => {
+  console.error("[cetus-worker] snapshot failed", error);
+});
+
+function sendSnapshot() {
+  return snapshotCoalescer.trigger();
 }
 
 async function runCompose(projectName: string, stackName: string, operationId: string, args: string[]) {
@@ -400,6 +411,7 @@ async function handleCommand(message: any) {
       const target = moveStackToTrash(stackName);
       appendLog(`\n[cetus] Moved stack to ${target}\n`);
     }
+    if (exitCode === 0) invalidateInventoryCaches();
     send({
       type: "operation.finished",
       operationId,
@@ -449,6 +461,7 @@ async function handleContainerAction(message: any) {
       timeoutMs: 45_000,
     });
     if (result.exitCode !== 0) throw new Error(result.stderr || "Docker action failed.");
+    invalidateInventoryCaches();
     await sendSnapshot();
     send({
       type: "container.actioned",
@@ -477,6 +490,7 @@ async function handleMaintenance(message: any) {
     });
     const result = await docker(maintenanceArgs(spec), { timeoutMs: 3 * 60_000 });
     if (result.exitCode !== 0) throw new Error(result.stderr || result.stdout || "Docker maintenance failed.");
+    invalidateInventoryCaches();
     await sendSnapshot();
     send({
       type: "maintenance.result",
@@ -657,6 +671,7 @@ async function handleAutoUpdateCommand(message: any) {
       message.config ?? {},
       (text) => send({ type: "operation.output", operationId, text }),
     );
+    if (result.status === "success") invalidateInventoryCaches();
     send({
       type: "operation.finished",
       operationId,
@@ -719,6 +734,7 @@ function finishWorkerSelfUpdate(pending: PendingSelfUpdate, status: "success" | 
     autoUpdateStatus: status,
   });
   clearPendingSelfUpdate(pending);
+  if (status === "success") invalidateInventoryCaches();
   void sendSnapshot();
   return true;
 }
@@ -964,7 +980,12 @@ function connect() {
       hostId,
       secret,
       name: workerName,
-      info: { localAddress: config.localAddress },
+      info: {
+        localAddress: config.localAddress,
+        cetusVersion: config.version,
+        selfUpdateSupported: Boolean(selfInfo),
+        cetusStack,
+      },
     });
   });
 
@@ -1068,6 +1089,6 @@ setInterval(() => {
     send({ type: "heartbeat" });
     void sendSnapshot();
   }
-}, 15_000);
+}, cadence.snapshotMs);
 
 connect();
