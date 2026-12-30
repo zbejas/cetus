@@ -159,6 +159,7 @@ import {
   getRemoteStack,
   endRemoteLogStream,
   endRemoteStackLogStream,
+  failRemoteExecsForHost,
   failRemoteLogStream,
   failRemoteLogStreamsForHost,
   failRemoteStackLogStream,
@@ -169,9 +170,11 @@ import {
   removeRemoteStackLogStream,
   requestWorkerContainerAction,
   requestWorkerMaintenance,
+  requestWorkerStackExec,
   resolveComposeWrite,
   resolveContainerAction,
   resolveMaintenance,
+  resolveStackExec,
   resolveMetadataWrite,
   registerWorker,
   rejectLogResponse,
@@ -419,6 +422,64 @@ async function runContainerAction(input: {
     request: input.request,
   });
   return { ok: true, output };
+}
+
+async function runStackExec(input: {
+  actor: Actor;
+  row: NonNullable<ReturnType<typeof getStackRow>>;
+  service: string;
+  command: string;
+  auditAction: string;
+  request?: Request;
+}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  assertTarget(input.actor, input.row.hostId, input.row.id);
+  const service = String(input.service ?? "");
+  const command = String(input.command ?? "");
+  if (!service || !command) {
+    throw new ApiError(422, "invalid_exec", "Service and command are required.");
+  }
+  if (command.length > 4_000) {
+    throw new ApiError(422, "invalid_exec", "Command is too long.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(service)) {
+    throw new ApiError(422, "invalid_service", "Service name is not valid.");
+  }
+  const owner = getHostRow(input.row.hostId);
+  let result: { stdout: string; stderr: string; exitCode: number };
+  if (owner?.kind === "worker") {
+    if (!getRemoteHost(input.row.hostId)?.ws) {
+      throw new ApiError(503, "worker_offline", "The worker for this host is not connected.");
+    }
+    result = await requestWorkerStackExec(input.row.hostId, {
+      stackName: input.row.name,
+      projectName: input.row.projectName,
+      service,
+      command,
+    });
+  } else {
+    result = await docker([
+      "compose",
+      "-p",
+      input.row.projectName,
+      "exec",
+      "-T",
+      service,
+      "sh",
+      "-lc",
+      command,
+    ], { cwd: input.row.dir, timeoutMs: 60_000 });
+  }
+  recordAudit({
+    actor: input.actor,
+    action: input.auditAction,
+    resourceType: "stack",
+    resourceId: input.row.id,
+    hostId: input.row.hostId,
+    stackId: input.row.id,
+    metadata: { service, command: command.slice(0, 240) },
+    request: input.request,
+  });
+  return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
 }
 
 async function runHostMaintenance(hostId: string, spec: MaintenanceInput): Promise<string> {
@@ -749,7 +810,7 @@ const mcpTools = [
   },
   {
     name: "stack_exec",
-    description: "Run a non-interactive command in a service container on the local host. Requires mcp:write and containers:exec.",
+    description: "Run a non-interactive command in a service container on a local or worker host. Requires mcp:write and containers:exec.",
     scope: "containers:exec",
     mode: "write",
     inputSchema: {
@@ -1395,33 +1456,13 @@ async function executeMcpTool(actor: Actor, name: string, args: Record<string, a
     }
     case "stack_exec": {
       const row = mcpStack(actor, args.stackId);
-      if (getHostRow(row.hostId)?.kind === "worker") {
-        throw new ApiError(501, "remote_exec_unsupported", "Remote stack exec is not supported yet.");
-      }
-      const service = String(args.service ?? "");
-      const command = String(args.command ?? "");
-      if (!service || !command) throw new ApiError(422, "invalid_exec", "Service and command are required.");
-      const result = await docker([
-        "compose",
-        "-p",
-        row.projectName,
-        "exec",
-        "-T",
-        service,
-        "sh",
-        "-lc",
-        command,
-      ], { cwd: row.dir, timeoutMs: 60_000 });
-      recordAudit({
+      return runStackExec({
         actor,
-        action: "mcp.service.exec",
-        resourceType: "stack",
-        resourceId: row.id,
-        hostId: row.hostId,
-        stackId: row.id,
-        metadata: { service, command: command.slice(0, 240) },
+        row,
+        service: String(args.service ?? ""),
+        command: String(args.command ?? ""),
+        auditAction: "mcp.service.exec",
       });
-      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
     }
     case "container_action": {
       const hostId = String(args.hostId ?? LOCAL_HOST_ID);
@@ -1921,6 +1962,25 @@ async function handleWorkerMessage(ws: any, raw: unknown) {
     return;
   }
 
+  if (message.type === "stack.exec.result") {
+    const exitCode = typeof message.exitCode === "number" && Number.isFinite(message.exitCode)
+      ? message.exitCode
+      : 1;
+    resolveStackExec(
+      String(message.requestId),
+      message.error
+        ? null
+        : {
+            stdout: typeof message.stdout === "string" ? message.stdout : "",
+            stderr: typeof message.stderr === "string" ? message.stderr : "",
+            exitCode,
+          },
+      message.error ? String(message.error) : null,
+      message.code ? String(message.code) : null,
+    );
+    return;
+  }
+
   if (message.type === "maintenance.result") {
     resolveMaintenance(
       String(message.requestId),
@@ -1952,6 +2012,7 @@ async function handleWorkerClose(ws: any) {
   if ([...workerConnections.values()].includes(hostId)) return;
   unregisterWorker(hostId);
   failRemoteLogStreamsForHost(hostId, "Worker disconnected before the log stream finished.");
+  failRemoteExecsForHost(hostId, "Worker disconnected before the command finished.");
   db.update(schema.host).set({ status: "offline", lastSeenAt: new Date() }).where(eq(schema.host.id, hostId)).run();
 }
 
@@ -2950,33 +3011,14 @@ export async function createApp() {
       const actor = await actorForScope(request, "containers:exec");
       const row = getStackRow(params.id);
       if (!row) throw new ApiError(404, "stack_not_found", "Stack not found.");
-      assertTarget(actor, row.hostId, row.id);
-      const owner = getHostRow(row.hostId);
-      if (owner?.kind === "worker") {
-        throw new ApiError(501, "remote_exec_unsupported", "Remote stack exec is not supported yet.");
-      }
-      const result = await docker([
-        "compose",
-        "-p",
-        row.projectName,
-        "exec",
-        "-T",
-        body.service,
-        "sh",
-        "-lc",
-        body.command,
-      ], { cwd: row.dir, timeoutMs: 60_000 });
-      recordAudit({
+      return runStackExec({
         actor,
-        action: "service.exec",
-        resourceType: "stack",
-        resourceId: row.id,
-        hostId: row.hostId,
-        stackId: row.id,
-        metadata: { service: body.service, command: body.command.slice(0, 240) },
+        row,
+        service: body.service,
+        command: body.command,
+        auditAction: "service.exec",
         request,
       });
-      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
     }, {
       body: t.Object({
         service: t.String(),

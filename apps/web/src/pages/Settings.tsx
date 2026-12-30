@@ -253,7 +253,7 @@ const MCP_TOOLS: { name: string; mode: "read" | "write"; scopes: string; descrip
   { name: "deploy_stack", mode: "write", scopes: "mcp:write + stacks:deploy", description: "Deploy a stack, optionally with profiles." },
   { name: "stack_lifecycle", mode: "write", scopes: "mcp:write + stacks:deploy", description: "Start, stop, restart, or down a stack." },
   { name: "service_action", mode: "write", scopes: "mcp:write + stacks:deploy", description: "Start, stop, or restart one service." },
-  { name: "stack_exec", mode: "write", scopes: "mcp:write + containers:exec", description: "Run a command in a local service container." },
+  { name: "stack_exec", mode: "write", scopes: "mcp:write + containers:exec", description: "Run a non-interactive command in a service container on a local or worker host." },
   { name: "container_action", mode: "write", scopes: "mcp:write + containers:write", description: "Start, stop, restart, pause, unpause, or remove a managed Compose container on any host." },
   { name: "apply_update", mode: "write", scopes: "mcp:write + updates:apply", description: "Run a manual health-gated update with default options." },
   { name: "apply_all_updates", mode: "write", scopes: "mcp:write + updates:apply", description: "Update every visible stack with an available image update." },

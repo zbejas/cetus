@@ -254,8 +254,8 @@ bun apps/server/src/worker.ts`
 
                   <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.55 }}>
                     After the worker connects, it appears on the overview and in the stacks table. Compose edits,
-                    delete, container actions, deploy, lifecycle, inventory, and logs work over the worker channel.
-                    Remote exec, snapshot restore, and interactive terminals are not part of this slice.
+                    delete, container actions, deploy, lifecycle, inventory, logs, and non-interactive remote exec work
+                    over the worker channel. Snapshot restore and interactive terminals are not part of this slice.
                   </div>
                 </div>
               ) : (

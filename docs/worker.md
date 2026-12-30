@@ -1,6 +1,6 @@
 # Worker mode - current slice
 
-Cetus workers are headless processes that dial out to one manager. This slice covers enrollment, live inventory, stack snapshots, compose edits, deploy and lifecycle commands, delete to trash, managed container actions, and live container and stack logs. Remote stack exec, snapshot restore, interactive terminals, and host shell are not enabled.
+Cetus workers are headless processes that dial out to one manager. This slice covers enrollment, live inventory, stack snapshots, compose edits, deploy and lifecycle commands, delete to trash, managed container actions, live container and stack logs, and non-interactive stack exec. Remote snapshot restore, interactive terminals, and host shell are not enabled.
 
 ## Key files
 
@@ -112,6 +112,8 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 | Worker to manager | `container.actioned` | Request ID, command output, or an error |
 | Manager to worker | `maintenance` | Validated image, volume, network, container, builder, or system maintenance |
 | Worker to manager | `maintenance.result` | Output or error after a fresh snapshot |
+| Manager to worker | `stack.exec` | Request ID, stack name, project name, service, and command |
+| Worker to manager | `stack.exec.result` | Request ID with `stdout`, `stderr`, and `exitCode`, or an error and optional code |
 | Manager to worker | `update-check` | Request ID and a batch of stack names and compose files |
 | Worker to manager | `update-check.result` | Request ID and one registry result per stack |
 | Manager to worker | `logs.request` | Stack name or container ID, tail count, timestamps, request ID |
@@ -153,6 +155,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - Remote compose and env edits through `compose.write` and `compose.written`. The worker validates YAML, snapshots the previous compose file under `.cetus/snapshots`, and writes atomically. A stale `baseHash` returns a conflict instead of overwriting.
 - Remote stack delete. The worker runs `compose down`, snapshots the compose file, and moves the stack directory to `data/trash` on the worker. The manager removes the index row after the operation succeeds.
 - Managed container start, stop, restart, pause, unpause, and remove through `container.action` and `container.actioned`. The worker rejects standalone containers without a Compose project label.
+- Remote non-interactive stack exec through `stack.exec` and `stack.exec.result`. The worker runs `docker compose -p <project> exec -T <service> sh -lc <command>` with a 60 second timeout and returns `{ "stdout": "...", "stderr": "...", "exitCode": 0 }`. A nonzero exit code is still a normal result.
 - Remote image, volume, network, container, builder, and system maintenance through `maintenance` and `maintenance.result`. The worker sends a fresh snapshot after a successful action.
 - Remote registry digest checks and task update targets through `update-check` and `auto-update`.
 - Per-host registry credentials through `registry.auth`. The worker writes `<data>/docker/config.json` with mode `0600`, merges a visible host `~/.docker/config.json` under the Cetus credentials, points `DOCKER_CONFIG` at that directory, and uses it for digest checks and image pulls. The manager sends the full Cetus replacement at enrollment, whenever a credential changes, and when a host moves groups or a group is deleted; offline workers receive the latest config when they reconnect.
@@ -178,7 +181,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 ## What is not in this slice
 
 - Remote snapshot listing and restore. `PUT /api/stacks/:id/snapshots/:file/restore` returns `501` for a worker stack, and the remote snapshot list stays empty. The worker still snapshots compose files on save and delete.
-- Remote stack exec and remote interactive terminals. The API returns `501` and the UI disables those controls.
+- Remote interactive terminals. The API returns `501` and the UI disables those controls.
 - Host shell is not shipped.
 - Worker TLS fingerprint pinning. Use `wss://` and a trusted certificate. The enrollment token and worker secret are the only auth factors today.
 
@@ -190,6 +193,7 @@ The socket carries JSON messages. Elysia parses JSON before the handler, so the 
 - A worker compose write uses `baseHash` to detect an out-of-band change. A conflict leaves the worker file untouched and returns `409` to the editor.
 - A worker delete moves the stack directory to `data/trash` on the worker, not on the manager. Back up the worker data directory if trash needs to survive a host loss.
 - A worker command is not idempotent if the WebSocket drops after the command starts. The operation row keeps the error, and the worker sends a fresh snapshot on reconnect.
+- Remote stack exec is non-interactive (`-T`) with a 60 second timeout on the worker. It returns `stdout`, `stderr`, and `exitCode`; a nonzero exit code is a normal result, not a command error. Transport, validation, or timeout failures return an error object instead.
 - The shared image healthcheck exits `0` when `CETUS_MODE=worker`. A worker does not serve HTTP, so probing `/api/health` would mark the container unhealthy and the stack degraded. Liveness over the worker socket is tracked separately with heartbeats.
 - Cetus worker stack identity is role-based. `stack.cetus_role` is `worker`, `manager`, or null. A remote stack is classified from the stored host descriptor by any service container ID, Compose project name, or normalized working directory match. Local stacks match the manager descriptor by project name or working directory. When a descriptor is missing or has no identity fields, classification falls back to a cached Compose or env `CETUS_MODE=worker` or `CETUS_MODE=manager` marker or the legacy literal `cetus-worker` name or project. Stack image strings are never used alone, so an unrelated user stack running the Cetus image stays visible. Roles are recomputed on local scans, remote snapshots, and worker `hello`. Worker `hello` without cached snapshot data never clears an existing role; positive descriptor matches still apply, and authoritative snapshot or local file evidence clears stale roles. When multiple stacks on one host share a project name, only one identity-matched candidate receives the descriptor role: all matched evidence is kept and ranked by service container ID, then normalized working directory, then Compose project name, with stack name and directory basename tie-breaks. The legacy literal `cetus-worker` name or project fallback can still classify an additional stack. Worker self-update lookup uses the same identity winner. Worker-role rows remain indexed for self-update lookup but are hidden from fleet lists, registry sweeps, update queues, bulk updates, and group actions. Manager-role rows stay visible and are protected from lifecycle actions and group actions. The Compose label `io.zbejas.cetus.role` is informational and optional; the runtime mode always sets the descriptor role.
 - The manager filters host, group, and stack results for API keys and user grants. Keep `getActorAccess`, `filterHostsForActor`, and `filterStacksForActor` in sync when adding routes or worker-facing tools.

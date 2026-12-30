@@ -175,7 +175,7 @@ The Compose files are the source of truth for YAML. SQLite is an index and contr
 
 ### Workers
 
-The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. On token enrollment the manager uses the normalized token name, then a valid `hello.name`, then `worker`; resumed connections and snapshots always use the stored host name. The manager answers with `enrolled`, including the manager-owned host name, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, update checks, updates, and log requests. Task runs use the existing compose and update messages; there is no task-specific worker message.
+The worker sends `hello` with either a one-time enrollment token or a stored host id and secret. On token enrollment the manager uses the normalized token name, then a valid `hello.name`, then `worker`; resumed connections and snapshots always use the stored host name. The manager answers with `enrolled`, including the manager-owned host name, then accepts snapshots, heartbeats, log chunks, update-check results, compose write results, container action results, stack exec results, and operation output. Manager commands include compose actions, metadata and compose writes, container actions, stack exec, update checks, updates, and log requests. Task runs use the existing compose and update messages; there is no task-specific worker message.
 
 Host groups are manager-side metadata only. An enrollment token may store an optional `groupId` that is applied when the host connects if the group still exists; no worker protocol message changes. Remote stacks inherit the host's group in unified views. Moving a host between groups or deleting a group resyncs registry auth with connected workers.
 
@@ -219,7 +219,7 @@ Enrollment tokens expire after 15 minutes and are single use. Reconnects use the
 
 - The manager is the only public HTTP surface. Never publish an inbound worker port; workers dial out.
 - SQLite is not the source of YAML. Editing a compose file on disk without a scan leaves the index stale until `syncStacks` runs.
-- Remote compose editing, delete, and managed container actions use explicit worker messages. Remote stack exec, snapshot restore, and remote PTY terminals are not implemented; the API returns `501` and the UI disables those controls instead of silently targeting the manager's Docker daemon.
+- Remote compose editing, delete, managed container actions, and non-interactive stack exec use explicit worker messages. Remote stack exec uses `stack.exec` and `stack.exec.result` on the worker and never silently targets the manager's Docker daemon. Remote snapshot restore and remote PTY terminals are not implemented; the API returns `501` and the UI disables those controls instead of silently targeting the manager's Docker daemon.
 - Standalone containers without a Compose project label are read-only in the UI and API. Add them to a Compose stack before managing their lifecycle.
 - The public URL is the better-auth issuer and is fixed at process start. Changing it requires a manager restart.
 - OIDC configuration is read when better-auth initializes. Save it, then restart the manager.

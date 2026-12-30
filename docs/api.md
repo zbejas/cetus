@@ -70,7 +70,7 @@ An MCP key needs `mcp:read` or `mcp:write` plus the resource scope for each tool
 | `create_stack`, `edit_stack_compose` | `mcp:write`, `stacks:write` | Local or worker stack files |
 | `delete_stack` | `mcp:write`, `stacks:delete` | Stack to trash after confirmation |
 | `deploy_stack`, `stack_lifecycle`, `service_action` | `mcp:write`, `stacks:deploy` | Compose operations |
-| `stack_exec` | `mcp:write`, `containers:exec` | Non-interactive command in a local service container |
+| `stack_exec` | `mcp:write`, `containers:exec` | Non-interactive command in a local or worker service container |
 | `container_action` | `mcp:write`, `containers:write` | Start, stop, restart, pause, unpause, or remove a managed Compose container |
 | `apply_update` | `mcp:write`, `updates:apply` | Health-gated image update for one stack |
 | `apply_all_updates` | `mcp:write`, `updates:apply` | Queue every visible stack with an available image update |
@@ -79,7 +79,7 @@ An MCP key needs `mcp:read` or `mcp:write` plus the resource scope for each tool
 | `rename_host` | `mcp:write`, `hosts:write` | Rename a host and return its host summary |
 | `run_host_group_action` | `mcp:write`, `stacks:deploy`; `updates:apply` when action is `update` | Start, stop, restart, or update visible stacks in a group or `ungrouped` |
 
-MCP and REST mutations write an audit entry with the actor, target, action, and a short command or argument summary. Host group tools additionally write their `hostgroup.*` or `host.group` entries. Host rename writes `host.rename` only when the name changes. Local and worker stacks support compose, env, and metadata edits, delete to trash, lifecycle actions, and managed container actions. Remote stack exec, remote snapshot restore, and remote interactive terminals are not implemented; the API returns `501` and the UI disables those controls. Standalone containers without a Compose project are read-only.
+MCP and REST mutations write an audit entry with the actor, target, action, and a short command or argument summary. Host group tools additionally write their `hostgroup.*` or `host.group` entries. Host rename writes `host.rename` only when the name changes. Local and worker stacks support compose, env, and metadata edits, delete to trash, lifecycle actions, managed container actions, and non-interactive stack exec. `POST /api/stacks/:id/exec` and MCP `stack_exec` run on the worker for a worker stack and return the same `{ "stdout": "...", "stderr": "...", "exitCode": 0 }` shape as a local stack without silently targeting the manager. Remote snapshot restore and remote interactive terminals are not implemented; the API returns `501` and the UI disables those controls. Standalone containers without a Compose project are read-only.
 
 ### Host names
 
