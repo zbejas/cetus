@@ -487,6 +487,49 @@ async function handleContainerAction(message: any) {
   }
 }
 
+async function handleStackExec(message: any) {
+  const requestId = String(message.requestId ?? "");
+  try {
+    if (!requestId) throw new Error("Request id is required.");
+    const stackName = String(message.stackName ?? "");
+    if (!safeStackName(stackName)) throw new Error("Stack name is not valid.");
+    const service = String(message.service ?? "");
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(service)) throw new Error("Service name is not valid.");
+    const command = typeof message.command === "string" ? message.command : String(message.command ?? "");
+    if (!command) throw new Error("Command is required.");
+    if (command.length > 4_000) throw new Error("Command is too long.");
+    const dir = path.join(stacksDir, stackName);
+    if (!dir.startsWith(`${stacksDir}${path.sep}`)) throw new Error("Stack path is outside the stacks directory.");
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error("Stack directory was not found.");
+    const projectName = String(message.projectName ?? stackName);
+    const result = await docker([
+      "compose",
+      "-p",
+      projectName,
+      "exec",
+      "-T",
+      service,
+      "sh",
+      "-lc",
+      command,
+    ], { cwd: dir, timeoutMs: 60_000 });
+    send({
+      type: "stack.exec.result",
+      requestId,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      exitCode: result.exitCode,
+    });
+  } catch (error) {
+    send({
+      type: "stack.exec.result",
+      requestId,
+      error: error instanceof Error ? error.message : "Stack exec failed.",
+      code: "exec_failed",
+    });
+  }
+}
+
 async function handleMaintenance(message: any) {
   const requestId = String(message.requestId);
   try {
@@ -1029,6 +1072,10 @@ function connect() {
     }
     if (message.type === "container.action") {
       void handleContainerAction(message);
+      return;
+    }
+    if (message.type === "stack.exec") {
+      void handleStackExec(message);
       return;
     }
     if (message.type === "maintenance") {

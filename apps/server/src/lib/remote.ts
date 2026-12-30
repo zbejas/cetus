@@ -73,6 +73,19 @@ const maintenanceRequests = new Map<string, {
   timer: ReturnType<typeof setTimeout>;
 }>();
 
+export interface RemoteStackExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+const stackExecRequests = new Map<string, {
+  hostId: string;
+  resolve: (result: RemoteStackExecResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}>();
+
 export interface RemoteLogStream {
   hostId: string;
   push: (text: string) => void;
@@ -322,6 +335,63 @@ export function resolveContainerAction(
     return;
   }
   request.resolve(output ?? "");
+}
+
+export function requestWorkerStackExec(
+  hostId: string,
+  input: { stackName: string; projectName: string; service: string; command: string },
+): Promise<RemoteStackExecResult> {
+  return new Promise((resolve, reject) => {
+    if (!workers.get(hostId)?.ws) {
+      reject(new ApiError(503, "worker_offline", "The worker for this host is not connected."));
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      stackExecRequests.delete(requestId);
+      reject(new ApiError(504, "remote_exec_timeout", "Worker did not finish the exec command in time."));
+    }, 70_000);
+    stackExecRequests.set(requestId, { hostId, resolve, reject, timer });
+    const sent = sendToWorker(hostId, {
+      type: "stack.exec",
+      requestId,
+      stackName: input.stackName,
+      projectName: input.projectName,
+      service: input.service,
+      command: input.command,
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      stackExecRequests.delete(requestId);
+      reject(new ApiError(503, "worker_offline", "The worker for this host is not connected."));
+    }
+  });
+}
+
+export function resolveStackExec(
+  requestId: string,
+  result: RemoteStackExecResult | null,
+  error: string | null,
+  code: string | null,
+) {
+  const request = stackExecRequests.get(requestId);
+  if (!request) return;
+  clearTimeout(request.timer);
+  stackExecRequests.delete(requestId);
+  if (error || !result) {
+    request.reject(new ApiError(500, code ?? "remote_exec_failed", error ?? "Worker stack exec failed."));
+    return;
+  }
+  request.resolve(result);
+}
+
+export function failRemoteExecsForHost(hostId: string, message: string) {
+  for (const [requestId, request] of stackExecRequests) {
+    if (request.hostId !== hostId) continue;
+    clearTimeout(request.timer);
+    stackExecRequests.delete(requestId);
+    request.reject(new ApiError(503, "worker_offline", message));
+  }
 }
 
 export function requestWorkerMaintenance(hostId: string, spec: MaintenanceInput): Promise<string> {

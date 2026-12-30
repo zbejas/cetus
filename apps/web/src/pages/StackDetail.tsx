@@ -303,7 +303,7 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
   }
 
   async function runConsole() {
-    if (!canExec || remoteStack || !consoleService || !consoleCommand.trim()) return;
+    if (!canExec || !consoleService || !consoleCommand.trim()) return;
     setConsoleRunning(true);
     setConsoleOutput(`$ docker compose exec -T ${consoleService} sh -lc ${JSON.stringify(consoleCommand)}\n\n`);
     try {
@@ -752,7 +752,6 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
                         selected={selected?.name === service.name}
                         canDeploy={canDeploy}
                         canExec={canExec}
-                        remote={remoteStack}
                         onSelect={() => setSelectedService(service.name)}
                         onAction={(action) => runServiceAction(service.name, action)}
                         onLogs={() => openServiceLogs(service.name)}
@@ -777,10 +776,8 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
                     ["stats", "Stats", Cpu],
                     ["console", "Console", Terminal],
                   ] as const).map(([key, label, Icon]) => {
-                    const blocked = key === "console" && (remoteStack || !canExec);
-                    const reason = remoteStack
-                      ? "Remote exec is not supported yet"
-                      : scopeReason("containers:exec");
+                    const blocked = key === "console" && !canExec;
+                    const reason = scopeReason("containers:exec");
                     return (
                       <button
                         key={key}
@@ -884,17 +881,15 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
                       variant="primary"
                       onClick={runConsole}
                       loading={consoleRunning}
-                      disabled={remoteStack || !canExec}
-                      aria-disabled={remoteStack || !canExec}
-                      title={remoteStack ? "Remote exec is not supported yet" : !canExec ? scopeReason("containers:exec") : undefined}
+                      disabled={!canExec}
+                      aria-disabled={!canExec}
+                      title={!canExec ? scopeReason("containers:exec") : undefined}
                     >
                       <Play size={13} /> Run
                     </Button>
                   </div>
                   <pre className="log-view" style={{ minHeight: 140, maxHeight: 240 }}>
-                    {consoleOutput || (remoteStack
-                      ? "Remote exec is not supported yet."
-                      : "Run a command inside a service container. This MVP console is non-interactive; the PTY terminal arrives with the worker protocol.")}
+                    {consoleOutput || "Run a non-interactive command inside a service container on the selected host and stack. Interactive terminals are not part of this slice."}
                   </pre>
                 </div>
               ) : null}
@@ -969,9 +964,9 @@ export function StackDetailPage({ stackId }: { stackId: string }) {
                         size="sm"
                         variant="ghost"
                         onClick={() => { setDockTab("console"); setConsoleService(selected.name); }}
-                        disabled={remoteStack || !canExec}
-                        aria-disabled={remoteStack || !canExec}
-                        title={remoteStack ? "Remote exec is not supported yet" : !canExec ? scopeReason("containers:exec") : undefined}
+                        disabled={!canExec}
+                        aria-disabled={!canExec}
+                        title={!canExec ? scopeReason("containers:exec") : undefined}
                       >
                         <Terminal size={13} /> Console
                       </Button>
@@ -1143,7 +1138,6 @@ function ServiceRow({
   selected,
   canDeploy,
   canExec,
-  remote,
   onSelect,
   onAction,
   onLogs,
@@ -1154,7 +1148,6 @@ function ServiceRow({
   selected: boolean;
   canDeploy: boolean;
   canExec: boolean;
-  remote: boolean;
   onSelect: () => void;
   onAction: (action: string) => void;
   onLogs: () => void;
@@ -1162,7 +1155,7 @@ function ServiceRow({
 }) {
   const stateLabel = service.state === "running" ? "Running" : titleCase(service.state);
   const deployReason = canDeploy ? undefined : scopeReason("stacks:deploy");
-  const consoleReason = remote ? "Remote exec is not supported yet" : canExec ? undefined : scopeReason("containers:exec");
+  const consoleReason = canExec ? undefined : scopeReason("containers:exec");
   return (
     <tr
       data-selected={selected}
